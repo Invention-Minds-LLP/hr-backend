@@ -90,11 +90,11 @@ export const createLeaveRequest = async (req: Request, res: Response) => {
     // configured) is booked as LOP at approval. CO/RH/LOP never use a balance.
 
     // const year = start.getFullYear();
-    // EL counts week-offs that fall inside the range (sandwich rule).
+    // EL counts week-offs inside the range (sandwich rule); Maternity counts every calendar day.
     const isEarnedLeave = lt.name === "EL";
     const requestedUnits = isHalfDay
       ? 0.5
-      : await countWorkingDays(employeeId, start, end, { includeWeekOffs: isEarnedLeave });
+      : await countWorkingDays(employeeId, start, end, leaveDayCountOpts(lt.name));
     if (isHalfDay && !isSameDate(new Date(startDate), new Date(endDate))) {
       return res.status(400).json({ error: "Half-day must be a single date" });
     }
@@ -1685,11 +1685,12 @@ export const updateLeaveStatus = async (req: AuthenticatedRequest, res: Response
         }
 
         const year = getFinancialYear(startDate);
-        // EL counts week-offs inside the range (sandwich rule); other types don't.
-        const isEarnedLeave = updatedLeave.leaveType.name === "EL";
+        // EL counts week-offs inside the range (sandwich rule); Maternity counts
+        // every calendar day; other types count working days only.
+        const dayCountOpts = leaveDayCountOpts(updatedLeave.leaveType.name);
         const requestedUnits = updatedLeave.isHalfDay
           ? 0.5
-          : await countWorkingDays(updatedLeave.employeeId, startDate, endDate, { includeWeekOffs: isEarnedLeave });
+          : await countWorkingDays(updatedLeave.employeeId, startDate, endDate, dayCountOpts);
 
         // ---- CO: consume credits only (leave balance untouched)
         if (updatedLeave.leaveType.name === "CO") {
@@ -1830,7 +1831,7 @@ export const updateLeaveStatus = async (req: AuthenticatedRequest, res: Response
           const monthEnd = new Date(calYear, m.month, 0);
           const from = startDate > monthStart ? startDate : monthStart;
           const to = endDate < monthEnd ? endDate : monthEnd;
-          const days = await countWorkingDays(updatedLeave.employeeId, from, to, { includeWeekOffs: isEarnedLeave });
+          const days = await countWorkingDays(updatedLeave.employeeId, from, to, dayCountOpts);
           if (days <= 0) continue;
 
           const paidForMonth = Math.min(days, paidBudget);
@@ -2158,6 +2159,20 @@ export const createLeaveBalances = async (req: Request, res: Response) => {
 
 const MS_PER_DAY = 86400000;
 
+/**
+ * How a leave type's days are counted against its balance:
+ *  - EL: week-offs inside the range count (sandwich rule), holidays don't.
+ *  - Maternity Leave: every calendar day counts (week-offs and holidays).
+ *  - everything else: working days only.
+ */
+export function leaveDayCountOpts(leaveTypeName: string) {
+  const isMaternity = leaveTypeName === "Maternity Leave";
+  return {
+    includeWeekOffs: leaveTypeName === "EL" || isMaternity,
+    includeHolidays: isMaternity,
+  };
+}
+
 export function daysInclusive(s: Date, e: Date) {
   const ss = new Date(s); ss.setHours(0, 0, 0, 0);
   const ee = new Date(e); ee.setHours(0, 0, 0, 0);
@@ -2174,14 +2189,19 @@ export function daysInclusive(s: Date, e: Date) {
 // counted as leave days. This implements the "Earned Leave sandwich rule" —
 // if an employee takes EL spanning a weekend, the weekend is deducted too.
 // Mandatory national holidays are still excluded even in that mode.
+//
+// When opts.includeHolidays is ALSO true, every calendar day counts (Maternity:
+// 26 weeks under the Maternity Benefit Act are continuous calendar days, so
+// 1 Dec – 31 May = 182 = the full entitlement).
 export async function countWorkingDays(
   employeeId: number,
   start: Date,
   end: Date,
-  opts?: { includeWeekOffs?: boolean },
+  opts?: { includeWeekOffs?: boolean; includeHolidays?: boolean },
 ): Promise<number> {
   if (start > end) return 0;
   const includeWeekOffs = !!opts?.includeWeekOffs;
+  if (includeWeekOffs && opts?.includeHolidays) return daysInclusive(start, end);
 
   // Fetch all mandatory holidays in the date range once
   const mandatoryHolidays = await prisma.holiday.findMany({
