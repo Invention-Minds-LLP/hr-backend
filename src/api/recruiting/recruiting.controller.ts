@@ -1855,6 +1855,14 @@ export class RecruitingController {
         include: { panel: { select: { employeeId: true } } },
       });
 
+      // Converting a normal interview: it becomes the group's first session.
+      if (hasGroupId) {
+        await tx.interview.updateMany({
+          where: { id: joinGroupId, applicationId, sessionGroupId: null },
+          data: { sessionGroupId: joinGroupId },
+        });
+      }
+
       // Anchor a brand-new multi-session group to this interview's own id.
       if (startNewGroup) {
         await tx.interview.update({
@@ -1871,7 +1879,7 @@ export class RecruitingController {
       });
 
       return created;
-    });
+    }, { maxWait: 10000, timeout: 30000 });
 
     // Email failure must NOT block interview creation — log and continue
     let mailStatus: "sent" | "failed" | "skipped" = "skipped";

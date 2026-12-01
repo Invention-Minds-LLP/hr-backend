@@ -2,10 +2,11 @@ import { Request, Response } from "express";
 import { prisma } from "../../lib/prisma";
 import { normalizeAttendanceStatus } from "../../lib/attendanceStatus";
 import {
-  countWorkingDays, getTouchedMonths, insertLedgerTx, getLastLedgerBalanceTx,
+  countWorkingDays, leaveDayCountOpts, getTouchedMonths, insertLedgerTx, getLastLedgerBalanceTx,
   getCalendarYear, computeTotalUsed, rebuildSummaryChainTx, earliestFyMonth,
 } from "../leave/leave.controller";
 import { createNotification } from "../notifications/notifications.controller";
+import { MAX_COMP_OFF_PER_MONTH, compOffExpiryFor, compOffMonthUsage } from "../../services/comOff.service";
 // NOTE: hr-corrections has its own local getFinancialYear() — reuse that.
 
 // ─── helpers ───────────────────────────────────────────────────────────────
@@ -665,13 +666,21 @@ export const manualCompOffGrant = async (req: Request, res: Response) => {
     }
 
     const work = atStartOfDay(new Date(workDate));
+    // Same 30-day validity as an earned credit. This defaulted to three months,
+    // so the emergency route quietly handed out a longer-lived credit than the
+    // approval flow did for the identical day's work.
     const expiry = expiryDate
       ? atStartOfDay(new Date(expiryDate))
-      : (() => {
-          const d = new Date(work);
-          d.setMonth(d.getMonth() + 3);
-          return d;
-        })();
+      : compOffExpiryFor(work);
+
+    // This route is the emergency valve and is deliberately exempt from the
+    // MAX_COMP_OFF_PER_MONTH entitlement the request flow enforces. Exempt is
+    // not the same as invisible: a grant that takes someone past the monthly
+    // allowance is stamped as such, so an exception reads as an exception
+    // rather than as another routine credit.
+    const usage = await compOffMonthUsage(Number(employeeId), work);
+    const overCap = usage.used >= MAX_COMP_OFF_PER_MONTH;
+    const monthLabel = usage.monthStart.toLocaleDateString('en-IN', { month: 'long', year: 'numeric' });
 
     const credit = await (prisma.compOffCredit as any).create({
       data: {
@@ -681,7 +690,9 @@ export const manualCompOffGrant = async (req: Request, res: Response) => {
         used: false,
         isManualGrant: true,
         grantedBy: performedBy,
-        grantReason: reason,
+        grantReason: overCap
+          ? `[OVER MONTHLY LIMIT — ${usage.used + 1} of ${MAX_COMP_OFF_PER_MONTH} for ${monthLabel}] ${reason}`
+          : reason,
       },
     });
 
@@ -926,8 +937,7 @@ export const weekOffHolidayOverride = async (req: Request, res: Response) => {
 
     // Auto-grant comp-off when MARK_WORKING on a holiday/week-off
     if (autoCompOff && overrideType === "MARK_WORKING") {
-      const expiry = new Date(targetDate);
-      expiry.setMonth(expiry.getMonth() + 3);
+      const expiry = compOffExpiryFor(targetDate);
       await (prisma.compOffCredit as any).create({
         data: {
           employeeId: Number(employeeId),
@@ -1214,10 +1224,10 @@ export const applyLeaveOnBehalf = async (req: any, res: Response) => {
     if (!lt)       return res.status(400).json({ error: "Invalid leave type" });
 
     const year = getFinancialYear(start);
-    // EL counts week-offs inside the range (sandwich rule); other types don't.
+    // EL counts week-offs inside the range (sandwich rule); Maternity counts every calendar day.
     const requestedUnits = isHalfDay
       ? 0.5
-      : await countWorkingDays(Number(employeeId), start, end, { includeWeekOffs: lt.name === 'EL' });
+      : await countWorkingDays(Number(employeeId), start, end, leaveDayCountOpts(lt.name));
 
     if (requestedUnits <= 0) {
       return res.status(400).json({ error: "Selected range contains no leave days (only holidays / week-offs)." });
@@ -1297,7 +1307,7 @@ export const applyLeaveOnBehalf = async (req: any, res: Response) => {
           const monthEnd   = new Date(calYear, m.month, 0);
           const from = start > monthStart ? start : monthStart;
           const to   = end   < monthEnd   ? end   : monthEnd;
-          const days = isHalfDay ? 0.5 : await countWorkingDays(Number(employeeId), from, to, { includeWeekOffs: lt.name === 'EL' });
+          const days = isHalfDay ? 0.5 : await countWorkingDays(Number(employeeId), from, to, leaveDayCountOpts(lt.name));
           if (days <= 0) continue;
           runningBalance -= days;
           await insertLedgerTx(tx as any, {

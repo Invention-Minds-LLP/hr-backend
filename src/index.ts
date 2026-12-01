@@ -70,6 +70,7 @@ import probationRoutes from "./api/probation/probation.routes";
 import managementRoutes from "./api/management/management.routes";
 import managerRoutes from "./api/manager/manager.routes";
 import moduleUsageRoutes from "./api/module-usage/module-usage.routes";
+import payrollAuditRoutes from "./api/payroll-audit/payroll-audit.routes";
 import { authenticateToken } from "./middleware/authMiddleware";
 import { softAuth, accessLogger } from "./middleware/accessLog";
 import { UPLOADS_DIR } from "./lib/fileStorage";
@@ -110,12 +111,20 @@ app.use(helmet({
   },
 }));
 
+// JSON body for 429s so every client (web, Capacitor, Expo) can show a readable
+// message instead of falling back to "Invalid credentials". Deliberately
+// generic: the limit is per IP, so it reveals nothing about any account, and
+// the 429 status + RateLimit headers already tell any script the same thing.
+const TOO_MANY_LOGIN_MSG = "Too many login attempts. Please wait 10 minutes and try again.";
+const TOO_MANY_REQUESTS_MSG = "Too many requests. Please wait a few minutes and try again.";
+
 // Global API rate limit (per IP). Blanket protection against scraping/abuse.
 app.use("/api/", rateLimit({
   windowMs: 10 * 60 * 1000,
   max: 500,
   standardHeaders: true,
   legacyHeaders: false,
+  message: { error: TOO_MANY_REQUESTS_MSG, message: TOO_MANY_REQUESTS_MSG },
 }));
 
 // Stricter limit on auth endpoints to blunt credential/OTP brute-forcing.
@@ -126,6 +135,7 @@ app.use(["/api/users/login", "/api/users/login-init", "/api/users/verify-otp",
     max: 20,
     standardHeaders: true,
     legacyHeaders: false,
+    message: { error: TOO_MANY_LOGIN_MSG, message: TOO_MANY_LOGIN_MSG },
   }));
 
 
@@ -265,6 +275,7 @@ app.use("/api/management", managementRoutes);
 // caller's own direct reports rather than the whole institution.
 app.use("/api/manager", managerRoutes);
 app.use("/api/module-usage", moduleUsageRoutes);
+app.use("/api/payroll-audit", payrollAuditRoutes);
 // Public endpoint — no auth required (employee responds via token link in email)
 app.post("/api/pip-respond/:token", respondViaToken);
 

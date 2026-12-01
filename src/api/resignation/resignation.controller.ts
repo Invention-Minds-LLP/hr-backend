@@ -12,6 +12,7 @@ import QRCode from 'qrcode';
 // import { Client } from 'basic-ftp';
 import { saveLocal, publicUrl as buildPublicUrl } from '../../lib/fileStorage';
 import { AuthenticatedRequest } from '../../middleware/authMiddleware';
+import { resolvePermissions } from '../../lib/permissionResolver';
 import { config } from '../../config';
 // import { ClearanceType } from '@prisma/client';
 const prisma = new PrismaClient();
@@ -822,14 +823,26 @@ export async function scheduleExitInterview(req: AuthenticatedRequest, res: Resp
     res.status(500).json({ error: 'Exit interview scheduling failed' });
   }
 }
-export async function createExitInterview(req: Request, res: Response) {
+export async function createExitInterview(req: AuthenticatedRequest, res: Response) {
   try {
     const d = req.body;
+    const resignationId = Number(d.resignationId);
+    if (!Number.isInteger(resignationId)) return res.status(400).json({ error: "resignationId is required" });
+    const existing = await prisma.exitInterview.findUnique({
+      where: { resignationId },
+      select: { employeeId: true, interviewerId: true },
+    });
+    if (!existing) return res.status(404).json({ error: "Exit interview has not been scheduled for this resignation" });
+    const access = await exitInterviewAccess(req, existing);
+    if (!access) return res.status(401).json({ error: 'Unauthorized' });
+    if (!access.write) return res.status(403).json({ error: 'Only HR or the assigned interviewer can submit this exit interview.' });
+
     const interview = await prisma.exitInterview.update({
-      where: { resignationId: d.resignationId },
+      where: { resignationId },
       data: {
-        employeeId: Number(d.employeeId),
-        interviewerId: d.interviewerId,
+        // The leaver is fixed when the interview is scheduled; never taken from the body.
+        // Only HR / admins may reassign the interviewer.
+        interviewerId: access.full && d.interviewerId != null ? d.interviewerId : existing.interviewerId,
         outcome: d.outcome,
         completedAt: new Date(),
 
@@ -877,14 +890,41 @@ export async function createExitInterview(req: Request, res: Response) {
 
 
 // GET one Exit Interview
-export async function getExitInterview(req: Request, res: Response) {
+/**
+ * Who may see / fill one exit interview: HR (roleId) and holders of
+ * admin.resignation.view (the Resignation admin pages) always; otherwise the
+ * scheduled interviewer, and — for reading only — the leaver themselves.
+ * Same rule as listExitInterviews.
+ */
+async function exitInterviewAccess(
+  req: AuthenticatedRequest,
+  interview: { employeeId: number | null; interviewerId: number | null },
+): Promise<{ actorId: number; full: boolean; read: boolean; write: boolean } | null> {
+  const actor = await getActor(req);
+  if (!actor) return null;
+  const full = actor.isHR || (await resolvePermissions(actor.id)).includes('admin.resignation.view' as any);
+  const isInterviewer = interview.interviewerId != null && interview.interviewerId === actor.id;
+  const isSubject = interview.employeeId != null && interview.employeeId === actor.id;
+  return { actorId: actor.id, full, read: full || isInterviewer || isSubject, write: full || isInterviewer };
+}
+
+export async function getExitInterview(req: AuthenticatedRequest, res: Response) {
   try {
     const id = Number(req.params.id);
+    if (!Number.isInteger(id)) return res.status(400).json({ error: "Invalid id" });
     const interview = await prisma.exitInterview.findUnique({
       where: { id },
-      include: { employee: true },
+      // Only the employee fields the web pages read (was the full employee record).
+      include: {
+        employee: {
+          select: { id: true, firstName: true, lastName: true, employeeCode: true, departmentId: true, gender: true, photoUrl: true },
+        },
+      },
     });
     if (!interview) return res.status(404).json({ error: "Not found" });
+    const access = await exitInterviewAccess(req, interview);
+    if (!access) return res.status(401).json({ error: 'Unauthorized' });
+    if (!access.read) return res.status(403).json({ error: 'You do not have access to this exit interview.' });
 
     const parsed = {
       ...interview,
@@ -907,10 +947,26 @@ export async function getExitInterview(req: Request, res: Response) {
 }
 
 // LIST all Exit Interviews
-export async function listExitInterviews(_req: Request, res: Response) {
+/**
+ * List exit interviews. HR (roleId) and holders of admin.resignation.view (the
+ * Resignation admin pages) see every interview; anyone else only interviews they
+ * are the subject of or are scheduled to conduct. Previously this returned every
+ * interview with the leaver's FULL employee record to any logged-in user, and the
+ * web filtered it in the browser. Only the employee fields the pages read are sent.
+ */
+export async function listExitInterviews(req: AuthenticatedRequest, res: Response) {
   try {
+    const actor = await getActor(req);
+    if (!actor) return res.status(401).json({ error: 'Unauthorized' });
+    const fullAccess = actor.isHR || (await resolvePermissions(actor.id)).includes('admin.resignation.view' as any);
+
     const all = await prisma.exitInterview.findMany({
-      include: { employee: true }, // get employee
+      where: fullAccess ? {} : { OR: [{ employeeId: actor.id }, { interviewerId: actor.id }] },
+      include: {
+        employee: {
+          select: { id: true, firstName: true, lastName: true, employeeCode: true, departmentId: true, gender: true, photoUrl: true },
+        },
+      },
       orderBy: { createdAt: "desc" },
     });
 

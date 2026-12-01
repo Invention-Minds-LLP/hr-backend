@@ -4073,6 +4073,8 @@ export const getShiftAdherenceReport = async (req: Request, res: Response) => {
 const MATCH_FILL = 'FFD5F5E3';
 const MISMATCH_FILL = 'FFFDEBD0';
 const NOSHIFT_FILL = 'FFF4F6F7';
+const LEAVE_FILL = 'FFFCF3CF';
+const TXT_LEAVE = 'FF9A7D0A';
 
 // Excel — colour-coded adherence grid + a salary-input "Worked-shift days" sheet.
 export const exportShiftAdherenceReport = async (req: Request, res: Response) => {
@@ -4183,6 +4185,9 @@ export const exportShiftAdherenceReport = async (req: Request, res: Response) =>
         } else if (c.type === 'ABSENT') {
           cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: ABSENT_FILL } };
           cell.value = { richText: [{ text: 'A', font: { bold: true, size: 8, color: { argb: TXT_RED } } }] };
+        } else if (c.type === 'LEAVE') {
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: LEAVE_FILL } };
+          cell.value = { richText: [{ text: c.leaveType ?? 'LEAVE', font: { bold: true, size: 8, color: { argb: TXT_LEAVE } } }] };
         } else if (c.type === 'MATCH') {
           cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: MATCH_FILL } };
           cell.value = { richText: [{ text: `${shiftShort(c.allottedName, c.allottedType)} ✓`, font: { bold: true, size: 8, color: { argb: TXT_GREEN } } }] };
@@ -4264,8 +4269,9 @@ export const exportShiftAdherenceReport = async (req: Request, res: Response) =>
     addLegend(6, 'A', ABSENT_FILL, 'Absent — shift allotted, no check-in', TXT_RED);
     addLegend(7, 'WO', WEEKOFF_FILL, 'Week off', TXT_MUTED);
     addLegend(8, 'H', HOLIDAY_FILL, 'Holiday', HOL_HEADER_FILL);
-    legend.getCell(10, 1).value = 'Sheet "Worked-shift days" = days each employee actually worked per shift type (salary input).';
-    legend.getCell(10, 1).font = { italic: true, size: 9, color: { argb: TXT_DARK } };
+    addLegend(9, 'CL / SL / …', LEAVE_FILL, 'On approved leave — cell shows the leave type', TXT_LEAVE);
+    legend.getCell(11, 1).value = 'Sheet "Worked-shift days" = days each employee actually worked per shift type (salary input).';
+    legend.getCell(11, 1).font = { italic: true, size: 9, color: { argb: TXT_DARK } };
 
     const fileName = `shift-adherence-${data.monthLabel.replace(/\s+/g, '-').toLowerCase()}.xlsx`;
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
@@ -4275,5 +4281,391 @@ export const exportShiftAdherenceReport = async (req: Request, res: Response) =>
   } catch (err: any) {
     console.error('exportShiftAdherenceReport error:', err);
     if (!res.headersSent) res.status(500).json({ error: 'Failed to export shift adherence report' });
+  }
+};
+
+/* ======================================================================
+   SHIFT TIMING DEVIATION REPORT (HR — read-only, nothing stored)
+   Employees who repeatedly don't keep their shift timing — late arrival
+   and/or early leaving — under conditions HR picks per run. Lists only the
+   employees who meet the condition, with the day-wise difference.
+
+   A day is judged only when the employee checked in AND has a shift
+   (that day's assignment, else their fixed shift). Week-offs, mandatory
+   holidays, approved leave (incl. half-day) and approved permission days
+   are skipped and never break a consecutive run; absent days are skipped
+   too. Only a worked, on-time day breaks a run.
+   Late/early maths mirror the HR dashboard's Punctuality watch.
+   ====================================================================== */
+
+type DeviationMode = 'TOTAL' | 'CONSECUTIVE';
+type DeviationCheck = 'LATE' | 'EARLY' | 'BOTH';
+
+type DeviationFilters = {
+  month: number;
+  year: number;
+  mode: DeviationMode;
+  minDays: number;
+  check: DeviationCheck;
+  lateGrace: number;   // minutes after shift start before it counts as late
+  earlyGrace: number;  // minutes before shift end before it counts as early leaving
+  departmentId: number | null;
+};
+
+type DeviationDay = {
+  iso: string;
+  dayName: string;
+  shiftName: string;
+  shiftTiming: string;
+  checkIn: string;
+  checkOut: string;
+  lateMin: number | null;   // set only when it counted as late
+  earlyMin: number | null;  // set only when it counted as early leaving
+};
+
+type DeviationRow = {
+  employeeId: number;
+  employeeCode: string | null;
+  name: string;
+  department: string;
+  workedDays: number;
+  deviationDays: number;
+  lateDays: number;
+  totalLateMin: number;
+  avgLateMin: number;
+  maxLateMin: number;
+  earlyDays: number;
+  totalEarlyMin: number;
+  avgEarlyMin: number;
+  maxEarlyMin: number;
+  longestStreak: number;
+  days: DeviationDay[];
+};
+
+type DeviationData = {
+  filters: DeviationFilters;
+  monthLabel: string;
+  conditionText: string;
+  departments: { id: number; name: string }[];
+  rows: DeviationRow[];
+};
+
+function parseDeviationFilters(q: any): DeviationFilters | string {
+  const month = Number(q.month);
+  const year = Number(q.year);
+  if (!month || !year || month < 1 || month > 12) return 'valid month (1-12) and year are required';
+  const int = (v: any, def: number, min: number, max: number) => {
+    if (v === undefined || v === null || v === '') return def;
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n))) : def;
+  };
+  const dept = Number(q.departmentId);
+  return {
+    month,
+    year,
+    mode: q.mode === 'CONSECUTIVE' ? 'CONSECUTIVE' : 'TOTAL',
+    check: q.check === 'LATE' || q.check === 'EARLY' ? q.check : 'BOTH',
+    minDays: int(q.minDays, 3, 1, 31),
+    lateGrace: int(q.lateGrace, 15, 0, 240),
+    earlyGrace: int(q.earlyGrace, 0, 0, 240),
+    departmentId: Number.isFinite(dept) && dept > 0 ? dept : null,
+  };
+}
+
+function deviationConditionText(f: DeviationFilters, monthLabel: string, deptName: string | null): string {
+  const late = `late arrival (more than ${f.lateGrace} min after shift start)`;
+  const early = `early leaving (more than ${f.earlyGrace} min before shift end)`;
+  const what = f.check === 'LATE' ? late : f.check === 'EARLY' ? early : `${late} or ${early}`;
+  const howOften = f.mode === 'CONSECUTIVE'
+    ? `on ${f.minDays} or more consecutive working days`
+    : `on ${f.minDays} or more days`;
+  const scope = deptName ? ` — ${deptName} department` : '';
+  return `${what.charAt(0).toUpperCase()}${what.slice(1)} ${howOften} in ${monthLabel}${scope}`;
+}
+
+async function buildTimingDeviationReport(f: DeviationFilters): Promise<DeviationData> {
+  const start = new Date(f.year, f.month - 1, 1);
+  const end = new Date(f.year, f.month, 1);
+  const daysInMonth = new Date(f.year, f.month, 0).getDate();
+  const monthLabel = `${start.toLocaleString('en-US', { month: 'long' })} ${f.year}`;
+
+  const [employees, departments] = await Promise.all([
+    prisma.employee.findMany({
+      where: {
+        employmentStatus: { in: ['ACTIVE', 'NOTICE_PERIOD'] },
+        ...(f.departmentId ? { departmentId: f.departmentId } : {}),
+      },
+      select: {
+        id: true, employeeCode: true, firstName: true, lastName: true, branchId: true,
+        Department: { select: { name: true } },
+      },
+      orderBy: [{ departmentId: 'asc' }, { firstName: 'asc' }],
+    }),
+    prisma.department.findMany({ select: { id: true, name: true }, orderBy: { name: 'asc' } }),
+  ]);
+  const deptName = f.departmentId ? departments.find(d => d.id === f.departmentId)?.name ?? null : null;
+  const base = { filters: f, monthLabel, conditionText: deviationConditionText(f, monthLabel, deptName), departments };
+  const empIds = employees.map(e => e.id);
+  if (!empIds.length) return { ...base, rows: [] };
+
+  const shiftSelect = { id: true, name: true, startTime: true, endTime: true } as const;
+  const [assignments, settings, attendance, leaves, permissions, approvals, calendar] = await Promise.all([
+    prisma.shiftAssignment.findMany({
+      where: { employeeId: { in: empIds }, date: { gte: start, lt: end } },
+      select: { employeeId: true, date: true, shift: { select: shiftSelect } },
+    }),
+    prisma.employeeShiftSetting.findMany({
+      where: { employeeId: { in: empIds }, mode: 'FIXED', fixedShiftId: { not: null } },
+      select: { employeeId: true, fixedShift: { select: shiftSelect } },
+    }),
+    prisma.attendance.findMany({
+      where: { employeeId: { in: empIds }, date: { gte: start, lt: end }, checkIn: { not: null } },
+      select: { employeeId: true, date: true, checkIn: true, checkOut: true },
+    }),
+    prisma.leaveRequest.findMany({
+      where: {
+        employeeId: { in: empIds }, status: 'APPROVED', cancelledAt: null,
+        startDate: { lt: end }, endDate: { gte: start },
+      },
+      select: { employeeId: true, startDate: true, endDate: true },
+    }),
+    prisma.permissionRequest.findMany({
+      where: { employeeId: { in: empIds }, status: 'APPROVED', day: { gte: start, lt: end } },
+      select: { employeeId: true, day: true },
+    }),
+    prisma.shiftApproval.findMany({
+      where: { employeeId: { in: empIds }, month: f.month, year: f.year, status: 'APPROVED', weekOffConfig: { not: Prisma.DbNull } },
+      select: { employeeId: true, weekOffConfig: true },
+    }),
+    prisma.holidayCalendar.findUnique({ where: { year: f.year }, include: { holidays: true } }),
+  ]);
+
+  type Shift = { id: number; name: string; startTime: Date; endTime: Date };
+  const assignedByKey = new Map<string, Shift>();
+  for (const a of assignments) if (a.shift) assignedByKey.set(`${a.employeeId}_${isoLocalDate(a.date)}`, a.shift);
+  const fixedByEmp = new Map<number, Shift>();
+  for (const s of settings) if (s.fixedShift) fixedByEmp.set(s.employeeId, s.fixedShift);
+  const attByKey = new Map<string, (typeof attendance)[number]>();
+  for (const a of attendance) attByKey.set(`${a.employeeId}_${isoLocalDate(a.date)}`, a);
+
+  const monthIsos: string[] = [];
+  for (let d = 1; d <= daysInMonth; d++) monthIsos.push(isoLocalDate(new Date(f.year, f.month - 1, d)));
+
+  // Days that are never judged (leave / permission), keyed employee_iso.
+  const excusedKeys = new Set<string>();
+  for (const l of leaves) {
+    const from = isoLocalDate(l.startDate);
+    const to = isoLocalDate(l.endDate);
+    for (const iso of monthIsos) if (iso >= from && iso <= to) excusedKeys.add(`${l.employeeId}_${iso}`);
+  }
+  for (const p of permissions) excusedKeys.add(`${p.employeeId}_${isoLocalDate(p.day)}`);
+
+  // Week-offs (approved monthly config; Sunday fallback) — same as the adherence report.
+  const firstWeekStart = new Date(start);
+  firstWeekStart.setDate(start.getDate() - start.getDay());
+  const weekOffByEmp = new Map<number, Set<string>>();
+  for (const ap of approvals) {
+    const parsed = parseWeekOffConfig(ap.weekOffConfig);
+    if (!parsed) continue;
+    const set = weekOffByEmp.get(ap.employeeId) ?? new Set<string>();
+    Object.entries(parsed.weeks).forEach(([wi, dow]) => {
+      const d = new Date(firstWeekStart);
+      d.setDate(firstWeekStart.getDate() + Number(wi) * 7 + Number(dow));
+      d.setHours(0, 0, 0, 0);
+      if (d >= start && d < end) set.add(isoLocalDate(d));
+    });
+    weekOffByEmp.set(ap.employeeId, set);
+  }
+
+  // Mandatory holidays: org-wide (branchId null) or the employee's own branch.
+  const holidays = (calendar?.holidays ?? []).filter(h => !h.isOptional);
+  const isHolidayFor = (branchId: number | null, iso: string) =>
+    holidays.some(h => isoLocalDate(h.date) === iso && (h.branchId == null || h.branchId === branchId));
+
+  const rows: DeviationRow[] = [];
+  for (const emp of employees) {
+    const empWeekOff = weekOffByEmp.get(emp.id);
+    const all: (DeviationDay & { inStreak: boolean })[] = [];
+    let workedDays = 0;
+    let run: number[] = [];   // indexes into `all` for the current consecutive run
+    let longestStreak = 0;
+
+    for (let d = 1; d <= daysInMonth; d++) {
+      const date = new Date(f.year, f.month - 1, d);
+      const iso = monthIsos[d - 1];
+      const key = `${emp.id}_${iso}`;
+      const isWeekOff = empWeekOff ? empWeekOff.has(iso) : date.getDay() === 0;
+      if (isWeekOff || isHolidayFor(emp.branchId ?? null, iso) || excusedKeys.has(key)) continue;
+
+      const att = attByKey.get(key);
+      if (!att?.checkIn) continue;                      // absent / not yet worked
+      const shift = assignedByKey.get(key) ?? fixedByEmp.get(emp.id);
+      if (!shift) continue;                             // nothing to compare against
+      workedDays++;
+
+      const shiftStart = anchorTimeToDate(date, shift.startTime);
+      let shiftEnd = anchorTimeToDate(date, shift.endTime);
+      if (shiftEnd.getTime() <= shiftStart.getTime()) shiftEnd = new Date(shiftEnd.getTime() + 24 * 60 * 60 * 1000); // overnight
+
+      const checkIn = new Date(att.checkIn);
+      const checkOut = att.checkOut ? new Date(att.checkOut) : null;
+      const lateMin = Math.round((checkIn.getTime() - shiftStart.getTime()) / 60000);
+      const earlyMin = checkOut ? Math.round((shiftEnd.getTime() - checkOut.getTime()) / 60000) : null;
+      const isLate = f.check !== 'EARLY' && lateMin > f.lateGrace;
+      const isEarly = f.check !== 'LATE' && earlyMin !== null && earlyMin > f.earlyGrace;
+
+      if (!isLate && !isEarly) { run = []; continue; } // on time → run broken
+
+      all.push({
+        iso, dayName: DAY_NAMES[date.getDay()],
+        shiftName: shift.name,
+        shiftTiming: `${hhmm(shift.startTime)}–${hhmm(shift.endTime)}`,
+        checkIn: hhmm(checkIn), checkOut: hhmm(checkOut),
+        lateMin: isLate ? lateMin : null,
+        earlyMin: isEarly ? earlyMin : null,
+        inStreak: false,
+      });
+      run.push(all.length - 1);
+      longestStreak = Math.max(longestStreak, run.length);
+      if (run.length >= f.minDays) for (const i of run) all[i].inStreak = true;
+    }
+
+    const qualifies = f.mode === 'CONSECUTIVE' ? longestStreak >= f.minDays : all.length >= f.minDays;
+    if (!qualifies) continue;
+
+    // Consecutive mode lists only the days inside qualifying runs.
+    const listed = (f.mode === 'CONSECUTIVE' ? all.filter(x => x.inStreak) : all)
+      .map(({ inStreak, ...day }) => day);
+    const lates = listed.filter(x => x.lateMin !== null).map(x => x.lateMin!);
+    const earlies = listed.filter(x => x.earlyMin !== null).map(x => x.earlyMin!);
+    const sum = (a: number[]) => a.reduce((s, n) => s + n, 0);
+
+    rows.push({
+      employeeId: emp.id,
+      employeeCode: emp.employeeCode ?? null,
+      name: `${emp.firstName} ${emp.lastName ?? ''}`.trim(),
+      department: emp.Department?.name ?? '—',
+      workedDays,
+      deviationDays: listed.length,
+      lateDays: lates.length,
+      totalLateMin: sum(lates),
+      avgLateMin: lates.length ? Math.round(sum(lates) / lates.length) : 0,
+      maxLateMin: lates.length ? Math.max(...lates) : 0,
+      earlyDays: earlies.length,
+      totalEarlyMin: sum(earlies),
+      avgEarlyMin: earlies.length ? Math.round(sum(earlies) / earlies.length) : 0,
+      maxEarlyMin: earlies.length ? Math.max(...earlies) : 0,
+      longestStreak,
+      days: listed,
+    });
+  }
+
+  rows.sort((a, b) =>
+    b.deviationDays - a.deviationDays
+    || (b.totalLateMin + b.totalEarlyMin) - (a.totalLateMin + a.totalEarlyMin));
+
+  return { ...base, rows };
+}
+
+// JSON — on-screen report.
+export const getTimingDeviationReport = async (req: Request, res: Response) => {
+  try {
+    const f = parseDeviationFilters(req.query);
+    if (typeof f === 'string') return res.status(400).json({ error: f });
+    return res.json(await buildTimingDeviationReport(f));
+  } catch (err: any) {
+    console.error('getTimingDeviationReport error:', err);
+    return res.status(500).json({ error: 'Failed to build shift timing deviation report' });
+  }
+};
+
+// Excel — Summary (one row per flagged employee) + Day-wise sheet.
+export const exportTimingDeviationReport = async (req: Request, res: Response) => {
+  try {
+    const f = parseDeviationFilters(req.query);
+    if (typeof f === 'string') return res.status(400).json({ error: f });
+    const data = await buildTimingDeviationReport(f);
+
+    const workbook = new ExcelJS.Workbook();
+    const headerFont: Partial<ExcelJS.Font> = { bold: true, size: 10, color: { argb: 'FFFFFFFF' } };
+    const writeHeader = (sheet: ExcelJS.Worksheet, rowIdx: number, labels: string[]) => {
+      labels.forEach((label, i) => {
+        const cell = sheet.getCell(rowIdx, i + 1);
+        cell.value = label;
+        cell.font = headerFont;
+        cell.alignment = { vertical: 'middle', horizontal: i < 3 ? 'left' : 'center', wrapText: true };
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: HEADER_FILL } };
+      });
+      sheet.getRow(rowIdx).height = 30;
+    };
+    const writeTitle = (sheet: ExcelJS.Worksheet, cols: number, text: string) => {
+      sheet.mergeCells(1, 1, 1, cols);
+      const t = sheet.getCell(1, 1);
+      t.value = text;
+      t.font = { bold: true, size: 14, color: { argb: 'FFFFFFFF' } };
+      t.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: HEADER_FILL } };
+      t.alignment = { vertical: 'middle', indent: 1 };
+      sheet.getRow(1).height = 26;
+      sheet.mergeCells(2, 1, 2, cols);
+      const c = sheet.getCell(2, 1);
+      c.value = `Condition: ${data.conditionText}. Week-offs, holidays, approved leave and permission days are not counted.`;
+      c.font = { italic: true, size: 9, color: { argb: TXT_DARK } };
+      c.alignment = { vertical: 'middle', indent: 1, wrapText: true };
+      sheet.getRow(2).height = 28;
+    };
+
+    // Summary sheet
+    const summaryCols = ['Employee', 'Code', 'Department', 'Worked days', 'Deviation days',
+      'Late days', 'Avg late (min)', 'Max late (min)', 'Early-out days', 'Avg early (min)',
+      'Max early (min)', 'Longest run (days)'];
+    const summary = workbook.addWorksheet('Summary', { views: [{ state: 'frozen', ySplit: 3 }] });
+    [26, 12, 18, 10, 11, 9, 11, 11, 11, 11, 11, 12].forEach((w, i) => (summary.getColumn(i + 1).width = w));
+    writeTitle(summary, summaryCols.length, `Shift Timing Deviation — ${data.monthLabel}`);
+    writeHeader(summary, 3, summaryCols);
+    let r = 4;
+    for (const row of data.rows) {
+      [row.name, row.employeeCode ?? '', row.department, row.workedDays, row.deviationDays,
+        row.lateDays, row.avgLateMin, row.maxLateMin, row.earlyDays, row.avgEarlyMin,
+        row.maxEarlyMin, row.longestStreak].forEach((v, i) => {
+        const cell = summary.getCell(r, i + 1);
+        cell.value = v;
+        cell.font = { size: 9, color: { argb: TXT_DARK } };
+        cell.alignment = { vertical: 'middle', horizontal: i < 3 ? 'left' : 'center' };
+      });
+      r++;
+    }
+    if (!data.rows.length) summary.getCell(4, 1).value = 'No employees meet this condition.';
+
+    // Day-wise sheet
+    const dayCols = ['Employee', 'Code', 'Department', 'Date', 'Day', 'Shift', 'Shift timing',
+      'Check-in', 'Late by (min)', 'Check-out', 'Left early by (min)'];
+    const daywise = workbook.addWorksheet('Day-wise', { views: [{ state: 'frozen', ySplit: 3 }] });
+    [26, 12, 18, 12, 7, 16, 13, 10, 11, 10, 12].forEach((w, i) => (daywise.getColumn(i + 1).width = w));
+    writeTitle(daywise, dayCols.length, `Shift Timing Deviation — ${data.monthLabel} — day-wise`);
+    writeHeader(daywise, 3, dayCols);
+    let dr = 4;
+    for (const row of data.rows) {
+      for (const d of row.days) {
+        const [y, m, dd] = d.iso.split('-');
+        [row.name, row.employeeCode ?? '', row.department, `${dd}-${m}-${y}`, d.dayName, d.shiftName,
+          d.shiftTiming, d.checkIn, d.lateMin ?? '', d.checkOut || '—', d.earlyMin ?? ''].forEach((v, i) => {
+          const cell = daywise.getCell(dr, i + 1);
+          cell.value = v;
+          const isDiff = (i === 8 && d.lateMin !== null) || (i === 10 && d.earlyMin !== null);
+          cell.font = { size: 9, bold: isDiff, color: { argb: isDiff ? TXT_RED : TXT_DARK } };
+          cell.alignment = { vertical: 'middle', horizontal: i < 3 ? 'left' : 'center' };
+        });
+        dr++;
+      }
+    }
+
+    const fileName = `shift-timing-deviation-${data.monthLabel.replace(/\s+/g, '-').toLowerCase()}.xlsx`;
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename=${fileName}`);
+    await workbook.xlsx.write(res);
+    res.end();
+  } catch (err: any) {
+    console.error('exportTimingDeviationReport error:', err);
+    if (!res.headersSent) res.status(500).json({ error: 'Failed to export shift timing deviation report' });
   }
 };

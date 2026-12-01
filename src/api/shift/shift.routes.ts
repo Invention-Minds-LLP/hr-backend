@@ -43,6 +43,8 @@ import {
   exportMonthlyShiftAttendanceReport,
   getShiftAdherenceReport,
   exportShiftAdherenceReport,
+  getTimingDeviationReport,
+  exportTimingDeviationReport,
 } from "./shift.controller";
 import { authenticateToken } from "../../middleware/authMiddleware";
 import { requireDownloadGrant } from "../../middleware/requireDownloadGrant";
@@ -135,6 +137,10 @@ router.get('/attendance-report/export', authenticateToken, requireDownloadGrant,
 /* HR shift adherence report (allotted vs actual shift) */
 router.get('/adherence-report', authenticateToken, getShiftAdherenceReport);
 router.get('/adherence-report/export', authenticateToken, requireDownloadGrant, exportShiftAdherenceReport);
+
+/* HR shift timing deviation report (repeated late arrival / early leaving) */
+router.get('/timing-deviation-report', authenticateToken, getTimingDeviationReport);
+router.get('/timing-deviation-report/export', authenticateToken, requireDownloadGrant, exportTimingDeviationReport);
 
 
 export default router;
