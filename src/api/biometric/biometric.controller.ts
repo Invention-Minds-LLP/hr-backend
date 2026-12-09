@@ -34,6 +34,57 @@ function parseDate(date: string) {
   return new Date(`${yyyy}-${mm}-${dd}T00:00:00`);
 }
 
+/**
+ * Write punch-derived overtime for one employee-day.
+ *
+ * OvertimeApproval is unique on (employeeId, date), so an employee who raised a
+ * request for this day already owns the row. This used to be a plain upsert
+ * whose update branch overwrote `minutes` — which meant:
+ *
+ *   - an approved-but-unacknowledged request paid the punch figure, defeating
+ *     the rule that nothing is payable until the manager confirms the work; and
+ *   - a manager's acknowledged figure was clobbered on the next sync, because
+ *     this job recomputes YESTERDAY and runs on nine crons through the day.
+ *
+ * For an employee-raised row the punch is evidence, not the figure: only the
+ * shift end and the check-out are recorded, so the manager can see what the
+ * clock says while the sanctioned/confirmed minutes stay the manager's to set.
+ * Rows from the automatic and HR paths keep the old behaviour exactly.
+ */
+async function writeDerivedOt(
+  employeeId: number,
+  date: Date,
+  otMin: number,
+  scheduledEnd: Date,
+  checkOut: Date,
+) {
+  const existing = await prisma.overtimeApproval.findUnique({
+    where: { employeeId_date: { employeeId, date } },
+    select: { id: true, source: true },
+  });
+
+  if (existing && (existing as any).source === 'EMPLOYEE_REQUEST') {
+    await prisma.overtimeApproval.update({
+      where: { id: existing.id },
+      data: { scheduledEnd, checkOut },
+    });
+    return;
+  }
+
+  await prisma.overtimeApproval.upsert({
+    where: { employeeId_date: { employeeId, date } },
+    create: {
+      employeeId,
+      date,
+      minutes: otMin,
+      scheduledEnd,
+      checkOut,
+      status: 'PENDING',
+    },
+    update: { minutes: otMin, scheduledEnd, checkOut },
+  });
+}
+
 function getCosecRange(d: Date) {
   const dd = String(d.getDate()).padStart(2, '0');
   const mm = String(d.getMonth() + 1).padStart(2, '0');
@@ -750,27 +801,7 @@ export async function runBiometricSync(isFinalRun: boolean, targetDate?: Date) {
     );
 
     if (otMin > 60 && otMin <= 720) {
-      await prisma.overtimeApproval.upsert({
-        where: {
-          employeeId_date: {
-            employeeId: rec.employeeId,
-            date: yesterday,
-          },
-        },
-        create: {
-          employeeId: rec.employeeId,
-          date: yesterday,
-          minutes: otMin,
-          scheduledEnd: schedEnd,
-          checkOut: rec.checkOut,
-          status: 'PENDING',
-        },
-        update: {
-          minutes: otMin,
-          scheduledEnd: schedEnd,
-          checkOut: rec.checkOut,
-        },
-      });
+      await writeDerivedOt(rec.employeeId, yesterday, otMin, schedEnd, rec.checkOut);
     }
 
 
@@ -859,14 +890,7 @@ export async function runOtAndLateLoginForDate(targetDate: Date) {
       if (schedEnd) {
         const otMin = Math.round((rec.checkOut.getTime() - schedEnd.getTime()) / 60000);
         if (otMin > 60 && otMin <= 720) {
-          await prisma.overtimeApproval.upsert({
-            where: { employeeId_date: { employeeId: rec.employeeId, date: day } },
-            create: {
-              employeeId: rec.employeeId, date: day, minutes: otMin,
-              scheduledEnd: schedEnd, checkOut: rec.checkOut, status: 'PENDING',
-            },
-            update: { minutes: otMin, scheduledEnd: schedEnd, checkOut: rec.checkOut },
-          });
+          await writeDerivedOt(rec.employeeId, day, otMin, schedEnd, rec.checkOut);
         }
       }
     }
