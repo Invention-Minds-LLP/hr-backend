@@ -23,22 +23,15 @@
 
 import { prisma } from '../../../lib/prisma';
 import { normalizeAttendanceStatus } from '../../../lib/attendanceStatus';
+import { istDateKey, loadPayDays, PayDay } from './payDays';
+
+export { istDateKey };
 
 /** Minutes of slack before a late arrival or early departure is flagged. */
 export const LATE_GRACE_MINUTES = 10;
 export const EARLY_GRACE_MINUTES = 10;
 
 const IST = 'Asia/Kolkata';
-
-/** YYYY-MM-DD in IST, so day boundaries match the working day, not UTC. */
-export function istDateKey(d: Date | string): string {
-  const date = new Date(d);
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: IST, year: 'numeric', month: '2-digit', day: '2-digit',
-  }).formatToParts(date);
-  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? '';
-  return `${get('year')}-${get('month')}-${get('day')}`;
-}
 
 /** HH:MM in IST, or null. */
 function istTime(d?: Date | string | null): string | null {
@@ -232,6 +225,14 @@ export async function buildEmployeeCalendar(
     return m;
   };
 
+  // Pay treatment, working days and LOP come from the same classifier the
+  // payslip uses — otherwise the "LOP matches" check compares two different
+  // rules and agrees with the wrong answer.
+  const payDays = await loadPayDays(employeeId, month, year, {
+    prefetched: { attendance: attendance as any[], leaves: leaves as any[], holidays },
+  });
+  const payDayMap = new Map<string, PayDay>((payDays?.days ?? []).map((pd) => [pd.date, pd]));
+
   const attMap = byDate(attendance as any);
   const otMap = byDate(otRecords);
   const lateMap = byDate(lateLogs);
@@ -334,28 +335,24 @@ export async function buildEmployeeCalendar(
     const status = normalizeAttendanceStatus(att?.status);
     const leaveIsLop = !!leave && (leave.lopUnits ?? 0) > 0;
 
+    const payDay = payDayMap.get(key);
     let payTreatment: CalendarDay['payTreatment'] = 'NOT_APPLICABLE';
-    if (status === 'PRESENT' || status === 'WFH' || status === 'COMP_OFF') payTreatment = 'PAID';
-    else if (status === 'WEEK_OFF' || status === 'HOLIDAY') payTreatment = 'PAID';
-    else if (status === 'HALF_DAY') payTreatment = 'HALF';
-    else if (status === 'LEAVE') payTreatment = leaveIsLop ? 'LOP' : 'PAID';
-    else if (status === 'ABSENT') payTreatment = 'LOP';
-    else if (!status) payTreatment = weekdayIdx === 0 ? 'PAID' : 'LOP';
+    if (payDay?.inDivisor) {
+      payTreatment = payDay.lop >= 1 ? 'LOP' : payDay.lop > 0 ? 'HALF' : 'PAID';
+    }
 
     // ── Roll up ─────────────────────────────────────────────────────────────
-    const isWeekOff = status === 'WEEK_OFF' || (!status && weekdayIdx === 0);
-    if (!isWeekOff && status !== 'HOLIDAY') summary.workingDays++;
+    // workingDays, presentDays, lopDays, weekOffDays and holidayDays are taken
+    // from the classifier after the loop.
+    const isWeekOff = !!payDay?.isWeekOff;
 
-    if (status === 'PRESENT') summary.presentDays++;
     if (status === 'HALF_DAY') summary.halfDays++;
     if (status === 'WFH') summary.wfhDays++;
     if (status === 'COMP_OFF') summary.compOffDays++;
     if (status === 'ABSENT') summary.absentDays++;
-    if (isWeekOff) summary.weekOffDays++;
-    if (status === 'HOLIDAY' || holiday) summary.holidayDays++;
     if (status === 'LEAVE') {
       summary.leaveDays++;
-      if (leaveIsLop) summary.lopDays++; else summary.paidLeaveDays++;
+      if (!leaveIsLop) summary.paidLeaveDays++;
 
       // Applied vs not, and approved vs still pending.
       if (leavePending) {
@@ -370,7 +367,6 @@ export async function buildEmployeeCalendar(
         summary.leaveUnpaidDays++;
       }
     }
-    if (payTreatment === 'LOP' && status !== 'LEAVE') summary.lopDays++;
     // Absent with nothing applied for is the case HR actually chases.
     if (status === 'ABSENT') summary.absentNotApplied++;
 
@@ -404,7 +400,8 @@ export async function buildEmployeeCalendar(
       date: key,
       day: d,
       weekday: WEEKDAYS[weekdayIdx],
-      isWeekend: weekdayIdx === 0,
+      // The employee's own week-off (rotational or Sunday), not just Sunday.
+      isWeekend: isWeekOff,
       // Return the normalised value so the UI never has to handle both casings.
       status,
       checkIn: istTime(att?.checkIn),
@@ -434,6 +431,14 @@ export async function buildEmployeeCalendar(
       source: att?.source ?? null,
       remarks: att?.reason ?? null,
     });
+  }
+
+  if (payDays) {
+    summary.workingDays = payDays.workingDays;
+    summary.presentDays = payDays.presentDays;
+    summary.lopDays = payDays.lopDays;
+    summary.weekOffDays = payDays.weekOffDays;
+    summary.holidayDays = payDays.holidayDays;
   }
 
   // ── Exceptions worth an approver's attention ──────────────────────────────

@@ -11,6 +11,7 @@ import { Request, Response } from 'express';
 import { prisma } from '../../lib/prisma';
 import { AuthenticatedRequest } from '../../middleware/authMiddleware';
 import { getDefaultCompany, backfillCompanyIds } from '../../lib/company';
+import { WORKING_DAYS_BASES } from '../payroll/calc/payDays';
 
 const COMPANY_FIELDS = [
   'name', 'legalName', 'isActive',
@@ -19,6 +20,7 @@ const COMPANY_FIELDS = [
   'addressLine1', 'addressLine2', 'city', 'state', 'pincode',
   'signatoryName', 'signatoryDesignation', 'signatoryPlace', 'logoUrl',
   'financeEmails',
+  'workingDaysBasis', 'fixedWorkingDays',
 ] as const;
 
 function pickCompanyFields(body: any): Record<string, any> {
@@ -27,6 +29,28 @@ function pickCompanyFields(body: any): Record<string, any> {
     if (body[key] !== undefined) data[key] = body[key];
   }
   return data;
+}
+
+/**
+ * The working-days basis divides every salary in the company, so a bad value
+ * must be refused rather than silently falling back. Returns an error message,
+ * or null when valid. Clears fixedWorkingDays for bases that don't use it.
+ */
+function validateWorkingDays(data: Record<string, any>): string | null {
+  if (data.workingDaysBasis === undefined) return null;
+  if (!(WORKING_DAYS_BASES as readonly string[]).includes(data.workingDaysBasis)) {
+    return `workingDaysBasis must be one of ${WORKING_DAYS_BASES.join(', ')}`;
+  }
+  if (data.workingDaysBasis === 'FIXED_DAYS') {
+    const n = Number(data.fixedWorkingDays);
+    if (!Number.isInteger(n) || n < 1 || n > 31) {
+      return 'Fixed working days must be a whole number between 1 and 31';
+    }
+    data.fixedWorkingDays = n;
+  } else {
+    data.fixedWorkingDays = null;
+  }
+  return null;
 }
 
 export const listCompanies = async (_req: Request, res: Response) => {
@@ -67,6 +91,8 @@ export const createCompany = async (req: Request, res: Response) => {
   try {
     const data = pickCompanyFields(req.body);
     if (!data.name) return res.status(400).json({ message: 'name is required' });
+    const daysError = validateWorkingDays(data);
+    if (daysError) return res.status(400).json({ message: daysError });
 
     // First company created becomes the default.
     const count = await (prisma as any).company.count();
@@ -85,9 +111,12 @@ export const createCompany = async (req: Request, res: Response) => {
 export const updateCompany = async (req: Request, res: Response) => {
   try {
     const id = Number(req.params.id);
+    const data = pickCompanyFields(req.body);
+    const daysError = validateWorkingDays(data);
+    if (daysError) return res.status(400).json({ message: daysError });
     const company = await (prisma as any).company.update({
       where: { id },
-      data: pickCompanyFields(req.body),
+      data,
     });
     res.json(company);
   } catch (err: any) {
@@ -166,8 +195,8 @@ export const getDefault = async (_req: Request, res: Response) => {
 // ─── statutory configuration ─────────────────────────────────────────────────
 
 const STATUTORY_FIELDS = [
-  'pfEnabled', 'pfEmployeeRate', 'pfEmployerRate', 'pfWageCeiling', 'pfCapAtCeiling',
-  'pfAdminChargeRate', 'edliRate', 'epsRate',
+  'pfEnabled', 'pfEmployeeRate', 'pfEmployerRate', 'pfWageCeiling', 'pfCapAtCeiling', 'pfEmployerCapAtCeiling',
+  'pfAdminChargeRate', 'pfAdminMinCharge', 'pfAdminMinChargeInactive', 'edliRate', 'epsRate',
   'esiEnabled', 'esiEmployeeRate', 'esiEmployerRate', 'esiWageLimit',
   'ptEnabled', 'ptState', 'ptSlabs',
   'lwfEnabled', 'lwfState', 'lwfEmployeeAmount', 'lwfEmployerAmount',
@@ -210,6 +239,17 @@ export const upsertStatutoryConfig = async (req: Request, res: Response) => {
       return res.status(400).json({ message: 'effectiveFrom is not a valid date' });
     }
 
+    // Payroll resolves ONE version per month (the latest in force), so a version
+    // starting mid-month would be applied to the whole of that month — over- or
+    // under-contributing for the days before it took effect. Say so rather than
+    // let it through silently; splitting a month is not supported.
+    const midMonthWarning = effectiveFrom.getDate() !== 1
+      ? `This version starts on day ${effectiveFrom.getDate()} of the month. Payroll applies one `
+        + `statutory version to a whole month, so it will be used for every day of that month. `
+        + `Date it the 1st of the month it should first apply to, and handle any part-month `
+        + `change manually.`
+      : null;
+
     const data: Record<string, any> = {};
     for (const key of STATUTORY_FIELDS) {
       if (req.body[key] !== undefined) data[key] = req.body[key];
@@ -237,7 +277,7 @@ export const upsertStatutoryConfig = async (req: Request, res: Response) => {
       update: data,
     });
 
-    res.json(config);
+    res.json(midMonthWarning ? { ...config, warning: midMonthWarning } : config);
   } catch (err: any) {
     res.status(500).json({ message: err.message });
   }

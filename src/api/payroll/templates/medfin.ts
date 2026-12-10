@@ -1,19 +1,25 @@
 import ExcelJS from 'exceljs';
 import { ColDef, RowCtx, SheetTemplate, round2, colLetter, CURRENCY_FMT, StatutoryRates } from './engine';
-import { professionalTaxFor, pfWageFor, PtSlab } from '../calc/statutory';
+import { professionalTaxFor, pfWageFor, pfEmployerWageFor, PtSlab } from '../calc/statutory';
 
 // ─── MEDFIN / Ekana working sheet ─────────────────────────────────────────────
 // Colour-coded working sheet: BLUE = HR input, YELLOW = Finance TDS,
-// GREY = auto-calc. CTC-based. Prorate base = calendar days. See engine.ts.
+// GREY = auto-calc. CTC-based. Prorate base = the payslip's working days, i.e.
+// the company's configured working-days basis (calc/payDays). It is per row
+// because the week-off-excluding bases give each employee their own divisor.
 
 const NAVY = 'FF1F3864';
-const CAL = '$E$2'; // calendar-days meta cell, referenced by GREY formulas
+
+/** Working days for a row; legacy payslips without one fall back to calendar days. */
+const workingDaysOf = (c: RowCtx) => c.ps?.workingDays || c.calendarDays;
 
 /** Excel formula for PF at the company's configured rate, applying the wage
- *  ceiling only when the company actually caps at it. */
+ *  ceiling only when the company actually caps at it — for both shares, or for
+ *  the employer share alone. Mirrors pfWageFor / pfEmployerWageFor. */
 function pfFormula(basicRef: string, rates: StatutoryRates, side: 'employee' | 'employer'): string {
   const rate = (side === 'employee' ? rates.pfEmployeeRate : rates.pfEmployerRate) / 100;
-  const wage = rates.pfCapAtCeiling ? `MIN(${basicRef},${rates.pfWageCeiling})` : basicRef;
+  const capped = rates.pfCapAtCeiling || (side === 'employer' && rates.pfEmployerCapAtCeiling);
+  const wage = capped ? `MIN(${basicRef},${rates.pfWageCeiling})` : basicRef;
   return `ROUND(${rate}*${wage},2)`;
 }
 
@@ -45,8 +51,9 @@ const COLS: ColDef[] = [
 
   { key: 'jobTitle', header: 'Job Title', group: 'ORGANISATION', role: 'value', kind: 'text', width: 18, value: c => c.emp.designation?.name ?? '' },
   { key: 'workerType', header: 'Worker Type', group: 'ORGANISATION', role: 'value', kind: 'text', width: 12, value: c => c.emp.employeeType ?? 'Regular' },
+  { key: 'workingDays', header: 'Working Days', group: 'ORGANISATION', role: 'value', kind: 'int', width: 10, value: workingDaysOf },
   { key: 'lopDays', header: 'LOP Days', group: 'ORGANISATION', role: 'inputHr', kind: 'int', width: 10, prefill: true, value: c => c.ps?.lopDays ?? 0, sum: true },
-  { key: 'daysPayable', header: 'Days Payable', group: 'ORGANISATION', role: 'calc', kind: 'int', width: 11, formula: (r, L) => `${CAL}-${L.lopDays}${r}` },
+  { key: 'daysPayable', header: 'Days Payable', group: 'ORGANISATION', role: 'calc', kind: 'int', width: 11, formula: (r, L) => `${L.workingDays}${r}-${L.lopDays}${r}` },
 
   { key: 'monthlyCtc', header: 'Monthly CTC (₹)', group: 'FULL MONTH SALARY STRUCTURE (₹)', role: 'calc', kind: 'money', width: 14, formula: (r, L) => `${L.fullGross}${r}+${L.fullPfEmployer}${r}+${L.lta}${r}+${L.mobileInternet}${r}+${L.mealFuel}${r}`, sum: true },
   { key: 'fullBasic', header: 'Full Mth Basic (₹)', group: 'FULL MONTH SALARY STRUCTURE (₹)', role: 'value', kind: 'money', width: 14, value: c => c.sal.basic, sum: true },
@@ -59,13 +66,15 @@ const COLS: ColDef[] = [
   { key: 'mobileInternet', header: 'Mobile & Internet (₹)', group: 'FULL MONTH SALARY STRUCTURE (₹)', role: 'value', kind: 'money', width: 14, value: c => c.sal.mobileInternet, sum: true },
   { key: 'mealFuel', header: 'Meal & Fuel (₹)', group: 'FULL MONTH SALARY STRUCTURE (₹)', role: 'value', kind: 'money', width: 13, value: c => c.sal.mealFuel, sum: true },
 
-  { key: 'proratedGross', header: 'Prorated Gross (₹)', group: 'PRORATED EARNINGS (₹)', role: 'calc', kind: 'money', width: 14, formula: (r, L) => `ROUND(${L.fullGross}${r}/${CAL}*${L.daysPayable}${r},2)`, sum: true },
-  { key: 'proratedBasic', header: 'Prorated Basic (₹)', group: 'PRORATED EARNINGS (₹)', role: 'calc', kind: 'money', width: 14, formula: (r, L) => `ROUND(${L.fullBasic}${r}/${CAL}*${L.daysPayable}${r},2)`, sum: true },
-  { key: 'proratedHra', header: 'Prorated HRA (₹)', group: 'PRORATED EARNINGS (₹)', role: 'calc', kind: 'money', width: 14, formula: (r, L) => `ROUND(${L.fullHra}${r}/${CAL}*${L.daysPayable}${r},2)`, sum: true },
-  { key: 'proratedSpecial', header: 'Prorated Special (₹)', group: 'PRORATED EARNINGS (₹)', role: 'calc', kind: 'money', width: 14, formula: (r, L) => `ROUND(${L.fullSpecial}${r}/${CAL}*${L.daysPayable}${r},2)`, sum: true },
+  { key: 'proratedGross', header: 'Prorated Gross (₹)', group: 'PRORATED EARNINGS (₹)', role: 'calc', kind: 'money', width: 14, formula: (r, L) => `ROUND(${L.fullGross}${r}/${L.workingDays}${r}*${L.daysPayable}${r},2)`, sum: true },
+  { key: 'proratedBasic', header: 'Prorated Basic (₹)', group: 'PRORATED EARNINGS (₹)', role: 'calc', kind: 'money', width: 14, formula: (r, L) => `ROUND(${L.fullBasic}${r}/${L.workingDays}${r}*${L.daysPayable}${r},2)`, sum: true },
+  { key: 'proratedHra', header: 'Prorated HRA (₹)', group: 'PRORATED EARNINGS (₹)', role: 'calc', kind: 'money', width: 14, formula: (r, L) => `ROUND(${L.fullHra}${r}/${L.workingDays}${r}*${L.daysPayable}${r},2)`, sum: true },
+  { key: 'proratedSpecial', header: 'Prorated Special (₹)', group: 'PRORATED EARNINGS (₹)', role: 'calc', kind: 'money', width: 14, formula: (r, L) => `ROUND(${L.fullSpecial}${r}/${L.workingDays}${r}*${L.daysPayable}${r},2)`, sum: true },
 
-  { key: 'pfEmployerDed', header: 'PF Employer (₹)', group: 'STATUTORY DEDUCTIONS (₹)', role: 'calc', kind: 'money', width: 13, formula: (r, L, rt) => pfFormula(`${L.fullBasic}${r}`, rt, 'employer'), sum: true },
-  { key: 'pfEmployeeDed', header: 'PF Employee (₹)', group: 'STATUTORY DEDUCTIONS (₹)', role: 'calc', kind: 'money', width: 13, formula: (r, L, rt) => pfFormula(`${L.fullBasic}${r}`, rt, 'employee'), sum: true },
+  // Deductions are on the basic EARNED this month (after LOP), like the payslip;
+  // the Full Mth PF columns above stay on full basic because they build the CTC.
+  { key: 'pfEmployerDed', header: 'PF Employer (₹)', group: 'STATUTORY DEDUCTIONS (₹)', role: 'calc', kind: 'money', width: 13, formula: (r, L, rt) => pfFormula(`${L.proratedBasic}${r}`, rt, 'employer'), sum: true },
+  { key: 'pfEmployeeDed', header: 'PF Employee (₹)', group: 'STATUTORY DEDUCTIONS (₹)', role: 'calc', kind: 'money', width: 13, formula: (r, L, rt) => pfFormula(`${L.proratedBasic}${r}`, rt, 'employee'), sum: true },
   { key: 'profTax', header: 'Prof Tax (₹)', group: 'STATUTORY DEDUCTIONS (₹)', role: 'calc', kind: 'money', width: 11, formula: (r, L, rt) => ptFormula(`${L.proratedGross}${r}`, rt), sum: true },
   { key: 'tds', header: 'Income Tax / TDS (₹)', group: 'STATUTORY DEDUCTIONS (₹)', role: 'inputFin', kind: 'money', width: 14, prefill: true, value: c => c.ps?.tds ?? 0, sum: true },
   { key: 'advanceRecovery', header: 'Advance Recovery (₹)', group: 'STATUTORY DEDUCTIONS (₹)', role: 'inputHr', kind: 'money', width: 14, value: c => c.ps?.advanceRecovery ?? 0, sum: true },
@@ -91,26 +100,28 @@ const COLS: ColDef[] = [
 ];
 
 function compute(ctx: RowCtx): Record<string, number> {
-  const { sal, ps, calendarDays, rates } = ctx;
+  const { sal, ps, rates } = ctx;
+  const workingDays = workingDaysOf(ctx);
   const fullBasic = sal.basic;
   const fullHra = sal.hra;
   const fullSpecial = round2(sal.specialAllowance + sal.medicalAllowance + sal.travelAllowance + sal.otherAllowances);
   const fullGross = round2(fullBasic + fullHra + fullSpecial);
   // Live rates, and the wage ceiling if the company caps PF at it.
-  const pfWage = sal.pfApplicable === false || !rates.pfEnabled ? 0 : pfWageFor(fullBasic, rates);
-  const fullPfEmployer = round2(pfWage * (rates.pfEmployerRate / 100));
-  const fullPfEmployee = round2(pfWage * (rates.pfEmployeeRate / 100));
+  const pfOn = sal.pfApplicable !== false && rates.pfEnabled;
+  const fullPfEmployer = pfOn ? round2(pfEmployerWageFor(fullBasic, rates) * (rates.pfEmployerRate / 100)) : 0;
+  const fullPfEmployee = pfOn ? round2(pfWageFor(fullBasic, rates) * (rates.pfEmployeeRate / 100)) : 0;
   const lta = sal.lta ?? 0, mobileInternet = sal.mobileInternet ?? 0, mealFuel = sal.mealFuel ?? 0;
   const monthlyCtc = round2(fullGross + fullPfEmployer + lta + mobileInternet + mealFuel);
 
   const lopDays = ps?.lopDays ?? 0;
-  const daysPayable = round2(calendarDays - lopDays);
-  const proratedGross = round2(fullGross / calendarDays * daysPayable);
-  const proratedBasic = round2(fullBasic / calendarDays * daysPayable);
-  const proratedHra = round2(fullHra / calendarDays * daysPayable);
-  const proratedSpecial = round2(fullSpecial / calendarDays * daysPayable);
+  const daysPayable = round2(workingDays - lopDays);
+  const proratedGross = round2(fullGross / workingDays * daysPayable);
+  const proratedBasic = round2(fullBasic / workingDays * daysPayable);
+  const proratedHra = round2(fullHra / workingDays * daysPayable);
+  const proratedSpecial = round2(fullSpecial / workingDays * daysPayable);
 
-  const pfEmployerDed = fullPfEmployer, pfEmployeeDed = fullPfEmployee;
+  const pfEmployerDed = pfOn ? round2(pfEmployerWageFor(proratedBasic, rates) * (rates.pfEmployerRate / 100)) : 0;
+  const pfEmployeeDed = pfOn ? round2(pfWageFor(proratedBasic, rates) * (rates.pfEmployeeRate / 100)) : 0;
   const profTaxV = rates.ptEnabled && sal.ptApplicable !== false
     ? professionalTaxFor(proratedGross, rates.ptSlabs as PtSlab[] | null, ps?.month ?? 6)
     : 0;
@@ -125,7 +136,7 @@ function compute(ctx: RowCtx): Record<string, number> {
   const totalCashOutflow = round2(totalNetPay + pfEmployerDed + pfEmployeeDed + profTaxV + tds);
 
   return {
-    lopDays, daysPayable, monthlyCtc, fullBasic, fullHra, fullSpecial, fullGross,
+    workingDays, lopDays, daysPayable, monthlyCtc, fullBasic, fullHra, fullSpecial, fullGross,
     fullPfEmployer, fullPfEmployee, lta, mobileInternet, mealFuel,
     proratedGross, proratedBasic, proratedHra, proratedSpecial,
     pfEmployerDed, pfEmployeeDed, profTax: profTaxV, tds, advanceRecovery, otherDeduction, totalDeductions,
@@ -147,7 +158,7 @@ function drawBanner(ws: ExcelJS.Worksheet, ctx: { org: string; monthLabel: strin
   ws.getCell('A2').value = 'PAYROLL MONTH →'; ws.getCell('A2').font = { bold: true };
   ws.getCell('B2').value = monthLabel; ws.getCell('B2').font = { bold: true, color: { argb: NAVY } };
   ws.getCell('D2').value = 'CALENDAR DAYS →'; ws.getCell('D2').font = { bold: true };
-  ws.getCell('E2').value = calendarDays; // $E$2 — referenced by GREY formulas
+  ws.getCell('E2').value = calendarDays; // informational; formulas use each row's Working Days
   ws.getCell('E2').font = { bold: true }; ws.getCell('E2').alignment = { horizontal: 'center' };
   ws.getCell('F2').value = 'PAYOUT DATE →'; ws.getCell('F2').font = { bold: true };
   ws.getCell('G2').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDDEBF7' } };

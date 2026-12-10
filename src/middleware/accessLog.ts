@@ -24,6 +24,7 @@ import path from 'path';
 import { config } from '../config';
 import { prisma } from '../lib/prisma';
 import { classifyRequest, noteSecurityEvent, isFileProbe } from '../lib/securityAlert';
+import { isPayrollAuditPath } from '../lib/payrollAudit';
 
 interface DecodedUser {
   empId?: number;
@@ -37,7 +38,10 @@ export function softAuth(req: Request, _res: Response, next: NextFunction) {
   const token = req.headers['authorization']?.split(' ')[1];
   if (token) {
     try {
-      (req as any).user = jwt.verify(token, config.jwtSecret) as DecodedUser;
+      const decoded = jwt.verify(token, config.jwtSecret, { algorithms: ['HS256'] }) as DecodedUser;
+      // Purpose tokens (MFA challenge, SSE ticket, download grant) are not
+      // sessions — log the request as anonymous, same as authenticateToken.
+      if (!decoded?.purpose) (req as any).user = decoded;
     } catch {
       // Invalid/expired token: leave req.user unset → counted as anonymous.
       // We do NOT reject here; protected routes' authenticateToken will.
@@ -122,8 +126,9 @@ export function accessLogger(req: Request, res: Response, next: NextFunction) {
       ua: userAgent,
     });
 
-    // 2) DB sink — all requests, or only flagged ones, per config.
-    if (config.security.logAllToDb || suspicious) {
+    // 2) DB sink — all requests, or only flagged ones, per config. Payroll
+    //    requests always go in: the payroll access audit reads them from here.
+    if (config.security.logAllToDb || suspicious || isPayrollAuditPath(reqPath)) {
       prisma.apiAccessLog
         .create({
           data: {

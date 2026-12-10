@@ -11,7 +11,7 @@ import QRCode from 'qrcode';
 // Legacy FTP upload (kept for reference / fallback). Files now go to local disk.
 // import { Client } from 'basic-ftp';
 import { saveLocal, publicUrl as buildPublicUrl } from '../../lib/fileStorage';
-import { AuthenticatedRequest } from '../../middleware/authMiddleware';
+import { AuthenticatedRequest, hasPermission } from '../../middleware/authMiddleware';
 import { resolvePermissions } from '../../lib/permissionResolver';
 import { config } from '../../config';
 // import { ClearanceType } from '@prisma/client';
@@ -166,14 +166,19 @@ export async function createResignation(req: AuthenticatedRequest, res: Response
  */
 export async function listResignations(req: Request, res: Response) {
   try {
-    const { scope, employeeId, managerId, status } = req.query as Record<string, string | undefined>;
+    const { scope, status } = req.query as Record<string, string | undefined>;
 
     const where: any = {};
     if (status) where.status = status as $Enums.ResignationStatus;
 
-    if (scope === 'mine' && employeeId) where.employeeId = Number(employeeId);
-    else if (scope === 'manager' && managerId) where.managerId = Number(managerId);
-    // scope=all -> no additional filter
+    // Scope by the caller, not by ?employeeId= / ?managerId= (which let anyone
+    // read anyone's resignation). Seeing every row needs the resignation screen.
+    const me = Number((req as any).user?.empId ?? 0);
+    if (!me) return res.status(403).json({ error: 'Forbidden' });
+    if (scope === 'mine') where.employeeId = me;
+    else if (scope === 'manager') where.managerId = me;
+    else if (!(await hasPermission(req, 'admin.resignation.view'))) where.employeeId = me;
+    // scope=all with the screen key -> no additional filter
 
     const rows = await prisma.resignationRequest.findMany({
       where,
@@ -202,6 +207,13 @@ export async function listResignations(req: Request, res: Response) {
 export async function getResignationById(req: Request, res: Response) {
   try {
     const id = Number(req.params.id);
+    // The resigning employee, their manager at submission, or the resignation screen.
+    const me = Number((req as any).user?.empId ?? 0);
+    const owner = await prisma.resignationRequest.findUnique({ where: { id }, select: { employeeId: true, managerId: true } });
+    if (!owner) return res.status(404).json({ error: 'Not found' });
+    if (owner.employeeId !== me && owner.managerId !== me && !(await hasPermission(req, 'admin.resignation.view'))) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
     const row = await prisma.resignationRequest.findUnique({
       where: { id },
       select: {

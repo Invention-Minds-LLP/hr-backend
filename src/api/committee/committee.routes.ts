@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { authenticateToken } from "../../middleware/authMiddleware";
+import { authenticateToken, requirePermission } from "../../middleware/authMiddleware";
 import {
   listCommittees, getCommittee, createCommittee, updateCommittee,
   addCommitteeMember, updateCommitteeMember, removeCommitteeMember,
@@ -7,6 +7,10 @@ import {
 } from "./committee.controller";
 
 const router = Router();
+
+// Only the Committees admin screen calls these. Before, anyone signed in could
+// add themselves to the ICC and then read every POSH case.
+router.use(authenticateToken, requirePermission("admin.committees.view"));
 
 // Committee CRUD
 router.get   ("/",                    authenticateToken, listCommittees);

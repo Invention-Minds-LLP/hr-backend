@@ -10,7 +10,13 @@ import { getEffectiveAttendanceMode } from "../../lib/attendanceMode";
  */
 export const recordPunch = async (req: Request, res: Response) => {
   try {
-    const { employeeId, type, activityType, latitude, longitude, address, photoUrl, notes } = req.body;
+    const { type, activityType, latitude, longitude, address, photoUrl, notes } = req.body;
+    // You can only punch for yourself — the body's employeeId let anyone mark
+    // a colleague present from anywhere.
+    const employeeId = Number((req as any).user?.empId ?? 0);
+    if (req.body?.employeeId && Number(req.body.employeeId) !== employeeId) {
+      return res.status(403).json({ message: "You can only record your own attendance" });
+    }
 
     if (!employeeId || !type || !activityType || latitude == null || longitude == null) {
       return res.status(400).json({ message: "employeeId, type, activityType, latitude, and longitude are required" });

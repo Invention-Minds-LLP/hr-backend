@@ -9,8 +9,17 @@ import { findActiveCommittee, getCommitteeMemberEmpIds } from "../committee/comm
 // --- File POSH case
 export const createPoshCase = asyncHandler(async (req: Request, res: Response) => {
   const {  accusedId, description } = req.body;
-  let complainantId = req.body.complainantId;
-  complainantId = Number(complainantId);
+  // The complainant is whoever files the case. Taking it from the body let
+  // anyone file a complaint in another employee's name.
+  const complainantId = Number((req as any).user?.empId ?? 0);
+  if (!complainantId) {
+    res.status(403).json({ error: "Only employees can file a POSH case" });
+    return;
+  }
+  if (accusedId && Number(accusedId) === complainantId) {
+    res.status(400).json({ error: "Complainant and accused cannot be the same person" });
+    return;
+  }
 
   // Bind the case to the active ICC (Internal Complaints Committee) if one is
   // configured. If not, we still create the case but fall back to the legacy
@@ -72,8 +81,10 @@ export const listPoshCases = asyncHandler(async (req: Request, res: Response) =>
   const cases = await prisma.poshCase.findMany({
     where,
     include: {
-      complainant: true,
-      accused: true,
+      // Names only — `true` returned whole employee rows (bank, ID numbers,
+      // health data) to anyone who could see the case.
+      complainant: { select: { id: true, firstName: true, lastName: true, employeeCode: true } },
+      accused: { select: { id: true, firstName: true, lastName: true, employeeCode: true } },
       hearings: true,
       // ICC handling this case (active members only) for the "Handled by" display.
       committee: {

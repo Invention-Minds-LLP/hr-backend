@@ -5,6 +5,8 @@ import { prisma } from "../../lib/prisma";
 import { sendWhatsAppTemplate } from "../leave/leave.controller";
 import { createNotification } from "../notifications/notifications.controller";
 import { BalanceCategory } from "@prisma/client";
+import { checkApprover } from "../../lib/approverCheck";
+import { hasPermission } from "../../middleware/authMiddleware";
 
 const PERMISSION_APPLY_TEMPLATE_ID = '888273';
 const PERMISSION_STATUS_TEMPLATE_ID = '909821';
@@ -27,7 +29,17 @@ function formatPhoneNumber(raw: string) {
 
 export const createPermissionRequest = async (req: Request, res: Response) => {
   try {
-    const { employeeId, permissionType, timing, day, startTime, endTime, reason } = req.body;
+    const { permissionType, timing, day, startTime, endTime, reason } = req.body;
+    // Raise for yourself; raising on someone else's behalf needs the leave admin screen.
+    const callerId = Number((req as any).user?.empId ?? 0);
+    let employeeId = callerId;
+    const requested = Number(req.body?.employeeId);
+    if (requested && requested !== callerId) {
+      if (!(await hasPermission(req, "admin.leave.view"))) {
+        return res.status(403).json({ error: "You can only raise requests for yourself" });
+      }
+      employeeId = requested;
+    }
 
     if (!employeeId || !permissionType || !timing || !day || !reason) {
       return res.status(400).json({ error: "All fields are required" });
@@ -547,8 +559,10 @@ export const getPermissionRequests = async (_req: Request, res: Response) => {
 export const updatePermissionStatus = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    const { status, userId, role, declineReason } = req.body;
+    const { status, role, declineReason } = req.body;
     // role = REPORTING_MANAGER | HR_MANAGER | MANAGEMENT
+    // Approver identity comes from the token, never the body.
+    const userId = Number((req as any).user?.empId ?? 0);
 
     if (!["APPROVED", "REJECTED"].includes(status)) {
       return res.status(400).json({ error: "Invalid status" });
@@ -572,6 +586,10 @@ export const updatePermissionStatus = async (req: Request, res: Response) => {
     }
 
     const emp = perm.employee;
+    const approverError = await checkApprover(userId, role, emp);
+    if (approverError) {
+      return res.status(403).json({ error: approverError });
+    }
     const hasIncharge = !!emp.inchargeId;
     const roleId = emp.roleId;        // 1=HR Manager, 2=Employee, 3=RM, 5=HOD
     const deptId = emp.departmentId;  // HR = 1

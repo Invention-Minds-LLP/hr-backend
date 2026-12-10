@@ -13,6 +13,7 @@
 //  UPLOADS_DIR. The FTP code is left in place (commented) as a fallback.
 // ─────────────────────────────────────────────────────────────────────────────
 
+import crypto from "crypto";
 import fs from "fs";
 import path from "path";
 import { config } from "../config";
@@ -33,6 +34,30 @@ export function toSubPath(remoteOrSubPath: string): string {
   return p;
 }
 
+// Resolve a stored sub-path to an absolute path, refusing anything that lands
+// outside UPLOADS_DIR. Sub-paths are often built from client-supplied file
+// names; formidable keeps forward slashes in a quoted filename, so
+// "../../dist/x.js" would otherwise write over application code.
+export function resolveInUploads(sub: string): string {
+  const root = path.resolve(UPLOADS_DIR);
+  const dest = path.resolve(root, sub);
+  if (!dest.startsWith(root + path.sep)) {
+    throw new Error(`Refusing upload path outside UPLOADS_DIR: ${JSON.stringify(sub)}`);
+  }
+  return dest;
+}
+
+// A stored file name that reveals nothing and can't be guessed or collide:
+// "<timestamp>_<16 random hex chars><ext>". Only the extension of the client's
+// name is kept, and only if it is short and alphanumeric — the rest of the
+// client name (paths, "..", spaces, unicode) is discarded. `original` may be a
+// client file name or a fallback such as "photo_12.png".
+export function uniqueUploadName(original?: string | null): string {
+  const ext = path.extname(path.basename(String(original ?? "").replace(/\\/g, "/"))).toLowerCase();
+  const safeExt = /^\.[a-z0-9]{1,8}$/.test(ext) ? ext : "";
+  return `${Date.now()}_${crypto.randomBytes(8).toString("hex")}${safeExt}`;
+}
+
 // Copy a freshly-uploaded temp file (from multer/formidable) into permanent
 // storage. `remoteOrSubPath` may be a legacy "/public_html/<folder>/<file>" or a
 // plain "<folder>/<file>" — both resolve to UPLOADS_DIR/<folder>/<file>.
@@ -48,7 +73,7 @@ export async function saveLocal(
   remoteOrSubPath: string
 ): Promise<string> {
   const sub = toSubPath(remoteOrSubPath);
-  const dest = path.join(UPLOADS_DIR, sub);
+  const dest = resolveInUploads(sub);
   await fs.promises.mkdir(path.dirname(dest), { recursive: true });
   const bytes = await compressUpload(localTempPath, sub);
   await fs.promises.writeFile(dest, bytes);
@@ -65,7 +90,7 @@ export function publicUrl(remoteOrSubPath: string): string {
 // Delete a stored file. A missing file is not treated as an error.
 export async function deleteLocal(remoteOrSubPath: string): Promise<void> {
   const sub = toSubPath(remoteOrSubPath);
-  const dest = path.join(UPLOADS_DIR, sub);
+  const dest = resolveInUploads(sub);
   try {
     await fs.promises.unlink(dest);
   } catch (err: any) {

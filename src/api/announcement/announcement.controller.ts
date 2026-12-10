@@ -2,7 +2,7 @@ import { Request, Response } from 'express';
 import { PrismaClient, Prisma } from '@prisma/client';
 // Legacy FTP upload (kept for reference / fallback). Files now go to local disk.
 // import { Client } from 'basic-ftp';
-import { saveLocal, publicUrl } from '../../lib/fileStorage';
+import { saveLocal, publicUrl, uniqueUploadName } from '../../lib/fileStorage';
 import fs from 'fs';
 import multer from 'multer';
 import { createNotification } from '../notifications/notifications.controller';
@@ -136,7 +136,8 @@ export async function createAnnouncement(req: Request, res: Response) {
 
     if (files && files.length) {
       for (const f of files) {
-        const remoteFileName = `${Date.now()}-${f.originalname}`;
+        // Random stored name; the original name is kept only as the display label.
+        const remoteFileName = uniqueUploadName(f.originalname);
         const remotePath = `/public_html/circulars/${remoteFileName}`;
         await uploadToFTP(f.path, remotePath);
         // const publicUrl = `https://hrproindia.in/circulars/${remoteFileName}`; // legacy FTP URL

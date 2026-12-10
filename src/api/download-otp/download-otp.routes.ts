@@ -1,6 +1,7 @@
 import { Router, Response } from 'express';
 import { prisma } from '../../lib/prisma';
 import { config } from '../../config';
+import { clientIp } from '../../lib/clientIp';
 import { authenticateToken, AuthenticatedRequest } from '../../middleware/authMiddleware';
 import {
   MAX_REASON,
@@ -98,8 +99,7 @@ router.post('/authorize', handle(async (req, res) => {
   });
   if (!user) throw new SecurityError(401, 'Your session has expired. Please log in again.');
 
-  const xfwd = (req.headers['x-forwarded-for'] as string) || '';
-  const ip = (xfwd.split(',')[0] || req.ip || req.socket?.remoteAddress || '').trim();
+  const ip = clientIp(req);
 
   // Download ID for the file footer: employee + IST date-time + this
   // employee's running download count. Two downloads by the same person in the

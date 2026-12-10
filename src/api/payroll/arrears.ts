@@ -169,6 +169,7 @@ export async function computeArrearFor(
       rates,
       flags: {
         pfApplicable: !!sal.pfApplicable,
+        epsApplicable: sal.epsApplicable !== false,
         esiApplicable: !!sal.esiApplicable,
         ptApplicable: !!sal.ptApplicable,
       },

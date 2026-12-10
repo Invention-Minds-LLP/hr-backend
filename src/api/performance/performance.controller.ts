@@ -23,11 +23,27 @@ import {
   parseScoreBands,
   templateMaxMarks,
   bandFor,
+  officialTotal,
+  canSeeOfficialTotal,
+  OFFICIAL_ROLE_ORDER,
   ReviewerRole,
   REVIEWER_ROLES,
   REVIEWER_ROLE_LABELS,
   LEGACY_REVIEWER_ROLE,
 } from "../../lib/performance-scoring";
+
+/**
+ * Blank a summary row's official total for a viewer who may not see it, and
+ * say so — the UI shows "Hidden" rather than "Draft" for a row that is scored.
+ */
+function maskOfficialTotal<T extends { marksScored: number | null; overallPerf: string | null; hrReviewedAt: Date | null }>(
+  row: T,
+  viewerRole: ReviewerRole | null,
+  isHR: boolean,
+): T & { officialHidden: boolean } {
+  if (canSeeOfficialTotal(viewerRole, isHR, row.hrReviewedAt)) return { ...row, officialHidden: false };
+  return { ...row, marksScored: null, overallPerf: null, officialHidden: true };
+}
 
 /**
  * Which column the caller may write on this employee's sheet. Falls back to the
@@ -466,6 +482,10 @@ export const submitResponses = async (req: Request, res: Response) => {
         });
       }
     }, { maxWait: 15000, timeout: 60000 });
+
+    const periods = [...new Set<string>((responses || []).map((r: any) => r.period))];
+    await refreshOfficialTotals(Number(employeeId), cycle, periods);
+
     res.json({ success: true, reviewerRole });
   } catch (err: any) {
     res.status(400).json({ error: err.message });
@@ -508,9 +528,11 @@ async function upsertSummary(
   const existing = await tx.performanceSummary.findFirst({
     where: { employeeId, cycle, period: s.period, templateId },
   });
+  // marksScored / overallPerf are deliberately NOT taken from the client: they
+  // are the official (HOD) total, computed by refreshOfficialTotals after the
+  // scores land. Each reviewer's browser used to send its own column's total
+  // here, so whoever saved last overwrote everyone else's.
   const fields = {
-    marksScored: s.marksScored,
-    overallPerf: s.overallPerf,
     employeeSig: s.employeeSig,
     supervisorSig: s.supervisorSig,
     hodSig: s.hodSig,
@@ -528,6 +550,59 @@ async function upsertSummary(
       ...fields,
     },
   });
+}
+
+/**
+ * Recompute and store the official total (see OFFICIAL_ROLE_ORDER) on every
+ * summary row for these periods. Each row is banded against its own template,
+ * so the client's templateId is never trusted for this.
+ *
+ * Runs after the scores are committed, outside the transaction — the remote DB
+ * is slow and the transaction is already questions × periods upserts long. It
+ * is idempotent: if it fails, the next save recomputes it.
+ */
+async function refreshOfficialTotals(employeeId: number, cycle: string, periods: string[]) {
+  if (!periods.length) return;
+
+  const rows = await prisma.performanceSummary.findMany({
+    where: { employeeId, cycle, period: { in: periods as any } },
+    select: {
+      id: true,
+      period: true,
+      overallPerf: true,
+      template: { select: { scoreBands: true, questions: { select: { id: true, weight: true } } } },
+    },
+  });
+  if (!rows.length) return;
+
+  const responses = await prisma.performanceResponse.findMany({
+    where: {
+      employeeId,
+      cycle,
+      period: { in: periods as any },
+      reviewerRole: { in: OFFICIAL_ROLE_ORDER },
+      score: { not: null },
+    },
+    select: { questionId: true, reviewerRole: true, score: true, period: true },
+  });
+
+  for (const row of rows) {
+    const questions = row.template?.questions ?? null;
+    const official = officialTotal(
+      responses.filter((r) => r.period === row.period),
+      questions,
+      parseScoreBands(row.template?.scoreBands),
+    );
+    await prisma.performanceSummary.update({
+      where: { id: row.id },
+      data: {
+        marksScored: official?.total ?? null,
+        // A row with no template has no maximum to band against — keep whatever
+        // band it already carries rather than blanking it.
+        overallPerf: questions ? (official?.band ?? null) : row.overallPerf,
+      },
+    });
+  }
 }
 
 // True when a final-review payload actually carries something worth storing.
@@ -664,11 +739,11 @@ export const getEmployeeForm = async (req: Request, res: Response) => {
     res.json({
       template,
       employee,
-      // The summary total and band still come back in `summaries` — that is the
-      // row the employee signs on the paper form. Only the per-question
-      // breakdown is withheld.
       responses: visibleResponses,
-      summaries,
+      // The official total is the HOD's marks, so it is withheld like any other
+      // reviewer's score: the employee gets it once HR signs the period off, an
+      // in-charge never does. See canSeeOfficialTotal.
+      summaries: summaries.map((s) => maskOfficialTotal(s, reviewerRole, isHR)),
       finalReview,
       reviewerRole,
       canSeeAllScores: isHR,
@@ -824,6 +899,8 @@ export const submitFullForm = async (req: Request, res: Response) => {
       await consumeEditRequest(requestId);
     }
 
+    await refreshOfficialTotals(Number(data.employeeId), data.cycle, [...submitted]);
+
     // 4) Notify HR when summaries are submitted without a final review yet.
     if (!finalReviewSupplied && data.summaries?.length) {
       const employee = await prisma.employee.findUnique({
@@ -962,6 +1039,33 @@ export const assignFormToEmployee = async (req: Request, res: Response) => {
           message: next
             ? `No period has opened yet — the first one opens on ${next.milestoneDate.toISOString().slice(0, 10)}.`
             : "No period has opened yet.",
+        });
+        continue;
+      }
+
+      // A department can hold several templates (e.g. one per designation), but
+      // an employee is appraised on ONE of them per period. A second template on
+      // the same period would list them twice and split the reviewers' scores.
+      // HR archives the old row first if the template genuinely needs changing.
+      const onOther = await prisma.performanceSummary.findFirst({
+        where: {
+          employeeId: id,
+          cycle: plan.cycle,
+          period: { in: due.map((p) => p.period) as any },
+          archivedAt: null,
+          NOT: { templateId: Number(templateId) },
+        },
+        select: { template: { select: { title: true } } },
+      });
+      if (onOther) {
+        results.push({
+          employeeId: id,
+          assigned: false,
+          track: plan.track,
+          cycle: plan.cycle,
+          employeeName: `${employee.firstName ?? ""} ${employee.lastName ?? ""}`.trim(),
+          message: `Already on template "${onOther.template?.title ?? "another template"}" for this cycle — `
+            + "archive those rows before switching template",
         });
         continue;
       }
@@ -1352,6 +1456,8 @@ export const getAllSummaries = async (req: Request, res: Response) => {
             email: true,
             dateOfJoining: true,
             reportingManager: true,
+            inchargeId: true,
+            departmentId: true,
             gender: true,
             photoUrl: true,
           }
@@ -1425,8 +1531,27 @@ export const getAllSummaries = async (req: Request, res: Response) => {
     // A recurring review is stored as YEAR_1 whatever year it covers, so the raw
     // period would show "1 Year" on a third-year row. Label each row by the year
     // its cycle actually represents.
+    // Same rule as the form: the official total is the HOD's marks. Resolved per
+    // row, since one caller can be HOD to one employee and in-charge to another.
+    const viewer = {
+      empId: Number.isFinite(empId) ? empId : null,
+      role: userRole,
+      deptId: Number.isFinite(deptId) ? deptId : null,
+      roleId: user?.roleId ?? null,
+    };
+    const viewerIsHR = isHRViewer(viewer);
+
     const rows = summaries.map((s) => ({
-      ...s,
+      ...maskOfficialTotal(
+        s,
+        resolveReviewerRole(viewer, {
+          id: s.employeeId,
+          departmentId: s.employee?.departmentId ?? null,
+          inchargeId: s.employee?.inchargeId ?? null,
+          reportingManager: s.employee?.reportingManager ?? null,
+        }),
+        viewerIsHR,
+      ),
       periodLabel: labelForCyclePeriod(
         s.employee?.dateOfJoining ? new Date(s.employee.dateOfJoining) : null,
         s.cycle,

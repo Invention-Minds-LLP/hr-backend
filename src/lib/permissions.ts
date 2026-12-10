@@ -81,6 +81,9 @@ export const PERMISSION_CATALOG = [
   // act, so the rule below seeds it to HR Manager only and it is widened from
   // the Role Permissions screen.
   { name: 'admin.archive.view', label: 'Archive', module: 'Administration · HR Ops' },
+  // Who opened which payroll screen / called which payroll API. Not the payroll
+  // key: the people running payroll shouldn't be the ones reviewing its trail.
+  { name: 'admin.payrollAudit.view', label: 'Payroll Access Log', module: 'Administration · HR Ops' },
 
   // HR Manual Entries
   { name: 'admin.forcePresent.view', label: 'Force Present', module: 'HR Manual Entries' },
@@ -266,6 +269,7 @@ export function computePermissions(ctx: PermissionContext): PermissionKey[] {
     'admin.letters.view': adminSection && !isRestricted && !isIncharge,
     'admin.assets.view': adminSection && !isRestricted && !isIncharge,
     'admin.archive.view': adminSection && isHRManager,
+    'admin.payrollAudit.view': adminSection && (isHRManager || isManagement),
     // Sits under /admin/* but is linked from the top-level nav, so no section gate.
     'admin.moduleUtilization.view': isManagement || isHRManager,
 

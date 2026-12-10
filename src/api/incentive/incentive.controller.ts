@@ -1,12 +1,31 @@
 import { Request, Response } from "express";
 import { prisma } from "../../lib/prisma";
 import { createNotification } from "../notifications/notifications.controller";
+import { resolvePermissions } from "../../lib/permissionResolver";
 
+/** Incentives page / HR side of Incentive Requests: may see everyone's incentives. */
+const FULL_ACCESS_KEYS = ["admin.incentives.view", "admin.incentiveRequests.view"];
+
+async function hasFullAccess(empId: number): Promise<boolean> {
+  const held = await resolvePermissions(empId);
+  return FULL_ACCESS_KEYS.some((k) => held.includes(k as any));
+}
+
+/**
+ * List incentives. Callers with the Incentives / Incentive Requests permission see
+ * everyone's (with the optional filters); anyone else only their own — the list
+ * used to return every employee's incentives to any logged-in user.
+ */
 export const getIncentives = async (req: Request, res: Response) => {
   try {
+    const callerId = Number((req as any).user?.empId ?? 0);
+    if (!callerId) return res.status(403).json({ error: "Forbidden" });
+    const fullAccess = await hasFullAccess(callerId);
+
     const { employeeId, status, type, requestedBy, source } = req.query;
     const where: any = {};
-    if (employeeId) where.employeeId = Number(employeeId);
+    if (!fullAccess) where.employeeId = callerId;
+    else if (employeeId) where.employeeId = Number(employeeId);
     if (status) where.status = String(status);
     if (type) where.type = String(type);
     if (requestedBy) where.requestedBy = Number(requestedBy);
@@ -31,6 +50,12 @@ export const getTeamIncentives = async (req: Request, res: Response) => {
   try {
     const managerId = Number(req.query.managerId);
     if (!managerId) return res.status(400).json({ error: "managerId is required" });
+    // A manager may only read their own team; HR (full access) may read any team.
+    const callerId = Number((req as any).user?.empId ?? 0);
+    if (!callerId) return res.status(403).json({ error: "Forbidden" });
+    if (managerId !== callerId && !(await hasFullAccess(callerId))) {
+      return res.status(403).json({ error: "You can only view your own team's incentives" });
+    }
 
     // Get employees reporting to this manager
     const teamEmployees = await prisma.employee.findMany({

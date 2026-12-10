@@ -5,7 +5,7 @@ import fs from 'fs';
 import path from 'path';
 // Legacy FTP upload (kept for reference / fallback). Files now go to local disk.
 // import { Client } from 'basic-ftp';
-import { saveLocal, publicUrl } from '../../lib/fileStorage';
+import { saveLocal, publicUrl, uniqueUploadName } from '../../lib/fileStorage';
 // const prisma = new PrismaClient();
 import { prisma } from "../../lib/prisma";
 import { createNotification } from '../notifications/notifications.controller';
@@ -49,6 +49,13 @@ export async function getAssignedTest(req: Request, res: Response) {
   const totalAttempts = assignment.test.maxAttempts; // Allowed attempts from test
   const attemptsTaken = assignment.attempts; // Attempts used
 
+  // The person taking the test must not receive the answer key; only
+  // evaluators (set by the route guard) see which options are correct.
+  const showKey = res.locals.evaluator === true;
+  const safeQuestions = showKey
+    ? questions
+    : questions.map(q => ({ ...q, options: q.options.map(({ isCorrect, ...o }: any) => o) }));
+
   res.json({
     ...assignment,
     attemptsInfo: {
@@ -58,22 +65,48 @@ export async function getAssignedTest(req: Request, res: Response) {
     },
     test: {
       ...assignment.test,
-      questions // attach questions dynamically
+      questions: safeQuestions // attach questions dynamically
     }
   });
 }
 
+/**
+ * The attempt and its assigned test must both belong to the caller, and must
+ * belong together. Returns the attempt's real testId (never the client's).
+ */
+async function loadOwnAttempt(
+  req: Request, attemptId: number, assignedTestId: number,
+): Promise<{ error: 403 | 404 | 409 } | { testId: number }> {
+  const me = Number((req as any).user?.empId ?? 0);
+  if (!me) return { error: 403 as const };
+  const [attempt, assigned] = await Promise.all([
+    prisma.evaluationAttempt.findUnique({ where: { id: attemptId }, select: { employeeId: true, testId: true, status: true } }),
+    prisma.assignedTest.findUnique({ where: { id: assignedTestId }, select: { employeeId: true, testId: true } }),
+  ]);
+  if (!attempt || !assigned) return { error: 404 as const };
+  if (attempt.employeeId !== me || assigned.employeeId !== me || attempt.testId !== assigned.testId) {
+    return { error: 403 as const };
+  }
+  if (attempt.status === 'Completed' || attempt.status === 'Pending Review') return { error: 409 as const };
+  return { testId: attempt.testId };
+}
+
 // POST /api/attempts/submit
-// body: { attemptId, assignedTestId, responses, score }
+// body: { attemptId, assignedTestId, responses }  (any client `score` is ignored)
 export async function submitAttempt(req: Request, res: Response) {
-  const { attemptId, assignedTestId, responses, score } = req.body;
+  const { attemptId, assignedTestId, responses } = req.body;
 
   try {
+    const own = await loadOwnAttempt(req, Number(attemptId), Number(assignedTestId));
+    if ('error' in own) return res.status(own.error).json({ error: own.error === 409 ? 'Attempt already submitted' : 'Forbidden' });
+    // Scored on the server — the client used to send its own score.
+    const score = await calcMCQScore(Array.isArray(responses) ? responses : [], own.testId);
+
     await prisma.$transaction([
       prisma.evaluationAttempt.update({
         where: { id: Number(attemptId) },
         data: {
-          score: Number(score) || 0,
+          score,
           status: 'Completed',
           response: JSON.stringify(responses ?? {}),
         },
@@ -122,8 +155,9 @@ export async function submitAttempt(req: Request, res: Response) {
     res.status(500).json({ error: 'Failed to submit attempt' });
   }
 }
+// Random stored name (safe extension only) — see uniqueUploadName.
 function sanitizeFileName(fileName: string): string {
-  return fileName.replace(/\s+/g, '_'); // replace spaces with underscore
+  return uniqueUploadName(fileName);
 }
 
 async function uploadToFTP(localFilePath: string, remoteFileName: string): Promise<any> {
@@ -155,14 +189,21 @@ export const submitAttemptDescriptive = async (req: Request, res: Response) => {
       uploadDir: TEMP_FOLDER,
       keepExtensions: true,
       multiples: true,
+      maxFileSize: 10 * 1024 * 1024,
+      maxTotalFileSize: 50 * 1024 * 1024,
     });
 
     form.parse(req, async (err, fields, files) => {
-      if (err) return res.status(500).json({ error: err.message });
+      if (err) return res.status(400).json({ error: 'Upload rejected' });
 
       const attemptId = Number(fields.attemptId);
       const assignedTestId = Number(fields.assignedTestId);
-      const testId = Number(fields.testId);
+      const own = await loadOwnAttempt(req, attemptId, assignedTestId);
+      if ('error' in own) {
+        for (const f of Object.values(files).flat()) { try { if (f) fs.unlinkSync(f.filepath); } catch { /* ignore */ } }
+        return res.status(own.error).json({ error: own.error === 409 ? 'Attempt already submitted' : 'Forbidden' });
+      }
+      const testId = own.testId;
       const rawResponses = Array.isArray(fields.responses)
         ? fields.responses[0]              // formidable sometimes gives array
         : fields.responses ?? '[]';        // fallback if undefined
@@ -297,7 +338,7 @@ export const getAllAttempts = async (req: Request, res: Response) => {
   try {
     const attempts = await prisma.evaluationAttempt.findMany({
       include: {
-        employee: true
+        employee: { select: { id: true, firstName: true, lastName: true, employeeCode: true, departmentId: true } }
       },
       orderBy: { createdAt: 'desc' }
     });

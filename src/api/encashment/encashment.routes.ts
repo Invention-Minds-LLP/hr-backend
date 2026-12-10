@@ -4,12 +4,16 @@ import {
   processEncashment,
   getEncashmentHistory,
 } from "./encashment.controller";
-import { authenticateToken } from "../../middleware/authMiddleware";
+import { authenticateToken, requirePermission, requireSelfOrPermission } from "../../middleware/authMiddleware";
 
 const router = Router();
 
-router.get("/eligible", authenticateToken, getEncashmentEligible);
-router.post("/process", authenticateToken, processEncashment);
-router.get("/history/:employeeId", authenticateToken, getEncashmentHistory);
+// Encashment pays out earned leave; `performedBy` came from the body and any
+// employee could process anyone's encashment.
+const canEncash = requirePermission("admin.encashment.view");
+
+router.get("/eligible", authenticateToken, canEncash, getEncashmentEligible);
+router.post("/process", authenticateToken, canEncash, processEncashment);
+router.get("/history/:employeeId", authenticateToken, requireSelfOrPermission("employeeId", "admin.encashment.view"), getEncashmentHistory);
 
 export default router;

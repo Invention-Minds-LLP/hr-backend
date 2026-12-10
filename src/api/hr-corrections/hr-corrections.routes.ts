@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { authenticateToken } from "../../middleware/authMiddleware";
+import { authenticateToken, requirePermission } from "../../middleware/authMiddleware";
 import {
   correctPunch,
   getPunchCorrectionList,
@@ -24,6 +24,10 @@ import {
 } from "./hr-corrections.controller";
 
 const router = Router();
+
+// HR Force Entry: punch/leave/attendance/OT/appraisal overrides feed payroll.
+// Every route needed only a login; now the HR Force Entry key.
+router.use(authenticateToken, requirePermission("admin.hrCorrections.view"));
 
 // Punch Correction
 router.post("/punch", authenticateToken, correctPunch);

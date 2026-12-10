@@ -1004,12 +1004,15 @@ export const logManualResponse = async (req: Request, res: Response) => {
       return res.status(410).json({ error: "This PIP is closed. Responses can only be logged while the PIP is active." });
     }
 
-    const method = req.body.method === "EMPLOYEE_SELF" ? "EMPLOYEE_SELF" : "HR_LOGGED";
+    // An employee replying on their own PIP is always EMPLOYEE_SELF; only HR
+    // (res.locals.pipAdmin, set by the route guard) can log on someone's behalf.
+    const isAdmin = res.locals.pipAdmin === true;
+    const method = !isAdmin || req.body.method === "EMPLOYEE_SELF" ? "EMPLOYEE_SELF" : "HR_LOGGED";
 
     const response = await prisma.pIPEmployeeResponse.create({
       data: {
         pipId,
-        employeeId: Number(employeeId || pip.employeeId),
+        employeeId: isAdmin ? Number(employeeId || pip.employeeId) : pip.employeeId,
         method,
         responseText: responseText.trim(),
       },

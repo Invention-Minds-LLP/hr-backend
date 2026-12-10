@@ -663,7 +663,19 @@ export async function convertInternship(req: Request, res: Response) {
 
         if (!newEmpId && createEmployee) {
             const inheritedDeptId = createEmployee.departmentId ?? intern.departmentId ?? null;
-            const { firstName, lastName, email, phone, departmentId, dateOfJoining, ...rest } = createEmployee;
+            const { firstName, lastName, email, phone, departmentId, dateOfJoining, ...extra } = createEmployee;
+            // Only plain profile fields may be copied from the body. Spreading the
+            // whole object let a caller set roleId, password, permissions, etc.
+            const CONVERT_FIELDS = [
+                'employeeCode', 'gender', 'dob', 'employmentType', 'employeeType', 'branchId',
+                'companyId', 'designationId', 'reportingManager', 'inchargeId', 'shiftId',
+            ];
+            const rest: Record<string, any> = {};
+            for (const k of CONVERT_FIELDS) if (extra[k] !== undefined) rest[k] = extra[k];
+            // A converted intern joins as a plain employee (2) or incharge (5),
+            // never HR (1), HOD (3) or Management (4) through this path.
+            const requestedRole = Number(extra.roleId);
+            rest.roleId = requestedRole === 5 ? 5 : 2;
             const emp = await prisma.employee.create({
                 data: {
                     // pass through any other Employee fields the caller provided

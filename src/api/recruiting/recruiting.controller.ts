@@ -3,9 +3,10 @@ import { Request, Response, NextFunction } from 'express';
 import { PrismaClient, JobStatus, ApplicationStatus, OfferStatus, JoinOutcome, RejectReason, EmploymentType, EmploymentStatus, Gender } from '@prisma/client';
 import formidable, { File as FormidableFile } from "formidable";
 import fs from "fs";
+import path from "path";
 // Legacy FTP upload (kept for reference / fallback). Files now go to local disk.
 // import { Client } from 'basic-ftp';
-import { saveLocal, publicUrl } from '../../lib/fileStorage';
+import { saveLocal, publicUrl, uniqueUploadName } from '../../lib/fileStorage';
 import bcrypt from "bcryptjs";
 import nodemailer from "nodemailer";
 import { createNotification } from '../notifications/notifications.controller';
@@ -36,6 +37,10 @@ const prisma = new PrismaClient();
 
 // Default IDs that used to be hard-coded throughout this file. Override per
 // client by setting these in the .env (see src/config).
+// Résumé types accepted from the public application form. Anything else
+// (.html, .svg, .exe …) is refused rather than stored and served.
+const RESUME_EXTENSIONS = [".pdf", ".doc", ".docx", ".rtf", ".odt", ".txt", ".jpg", ".jpeg", ".png", ".webp"];
+
 const RECRUITING_DEFAULTS = {
   hrDepartmentId:     config.recruiting.hrDepartmentId,
   defaultBranchId:    config.recruiting.defaultBranchId,
@@ -572,8 +577,11 @@ export class RecruitingController {
   // });
 
 
+  // PUBLIC route (careers form, no login): everything here is attacker-supplied.
   createApplication = asyncHandler(async (req, res) => {
-    const form = formidable({ multiples: false });
+    // The web form caps résumés at 1 MB; 5 MB leaves headroom for other clients
+    // while stopping formidable's 200 MB default being used to fill the disk.
+    const form = formidable({ multiples: false, maxFiles: 1, maxFileSize: 5 * 1024 * 1024 });
 
     form.parse(req, async (err, fields, files) => {
       if (err) {
@@ -587,7 +595,11 @@ export class RecruitingController {
           ? Number(Array.isArray(fields.jobId) ? fields.jobId[0] : fields.jobId)
           : undefined;
 
-        const candidateId = fields.candidateId
+        // Attaching an application to an existing candidate id is only honoured
+        // for a signed-in employee. Anonymously it let anyone enumerate ids and
+        // read back each candidate's stored record.
+        const isEmployeeCaller = Number((req as any).user?.empId ?? 0) > 0;
+        const candidateId = isEmployeeCaller && fields.candidateId
           ? Number(Array.isArray(fields.candidateId) ? fields.candidateId[0] : fields.candidateId)
           : undefined;
 
@@ -672,7 +684,16 @@ export class RecruitingController {
 
         if (resumeFile) {
           const filePath = resumeFile.filepath;
-          const fileName = `${Date.now()}_${resumeFile.originalFilename}`;
+          const ext = path.extname(resumeFile.originalFilename || "").toLowerCase();
+          if (!RESUME_EXTENSIONS.includes(ext)) {
+            try { fs.unlinkSync(filePath); } catch { }
+            return res.status(400).json({
+              error: `Resume must be one of: ${RESUME_EXTENSIONS.join(", ")}`,
+            });
+          }
+          // Random stored name: the client's file name previously went straight
+          // into the path ("../" escaped the uploads folder) and was guessable.
+          const fileName = uniqueUploadName(resumeFile.originalFilename);
           const remoteFilePath = `/public_html/resume/${fileName}`;
 
           await uploadToFTP(filePath, remoteFilePath);
@@ -683,7 +704,11 @@ export class RecruitingController {
           fs.unlinkSync(filePath);
         }
 
-        console.log("Resume URL to save:", resumeUrl);
+        // A typed-in résumé link is shown to recruiters in an iframe, so only
+        // plain http(s) links are kept — never javascript:/data: URLs.
+        if (candidate && typeof candidate.resumeUrl === "string" && !/^https?:\/\//i.test(candidate.resumeUrl.trim())) {
+          candidate.resumeUrl = undefined;
+        }
 
 
         // --- Transaction ---
@@ -757,7 +782,9 @@ export class RecruitingController {
         }
 
 
-        res.status(201).json(app);
+        // Confirmation only. The full row (with the candidate record) was sent
+        // back to anonymous callers; no client reads more than this.
+        res.status(201).json({ id: app.id, jobId: app.jobId, candidateId: app.candidateId, status: app.status });
       } catch (error) {
         console.error("Error creating application:", error);
         res.status(500).json({ error: "Internal server error" });

@@ -20,6 +20,7 @@ import { initDocumentExpiryReminderCron } from "./document-expiry.scheduler";
 import { flushSecurityAlerts } from "../lib/securityAlert";
 import { config } from "../config";
 import { prisma } from "../lib/prisma";
+import { PAYROLL_AUDIT_PREFIXES, pathMatchesPrefixes } from "../lib/payrollAudit";
 // import { sendInternshipEndReminders } from "../api/internship/internship.controller";
 
 export async function startSchedulers() {
@@ -58,12 +59,22 @@ export async function startSchedulers() {
     });
 
     // Daily at 03:30 — prune ApiAccessLog rows older than the retention window
-    // so the table doesn't grow unbounded.
+    // so the table doesn't grow unbounded. Payroll rows (the payroll access
+    // audit) have their own, longer window.
     cron.schedule("30 3 * * *", async () => {
       try {
-        const cutoff = new Date(Date.now() - config.security.retentionDays * 24 * 60 * 60 * 1000);
-        const r = await prisma.apiAccessLog.deleteMany({ where: { createdAt: { lt: cutoff } } });
-        if (r.count > 0) console.log(`[CRON] pruned ${r.count} ApiAccessLog row(s) older than ${config.security.retentionDays}d`);
+        const day = 24 * 60 * 60 * 1000;
+        const generalDays = config.security.retentionDays;
+        const payrollDays = Math.max(config.security.payrollRetentionDays, generalDays);
+        const payrollPaths = pathMatchesPrefixes(PAYROLL_AUDIT_PREFIXES);
+        const r = await prisma.apiAccessLog.deleteMany({
+          where: { createdAt: { lt: new Date(Date.now() - generalDays * day) }, NOT: { OR: payrollPaths } },
+        });
+        const rp = await prisma.apiAccessLog.deleteMany({
+          where: { createdAt: { lt: new Date(Date.now() - payrollDays * day) }, OR: payrollPaths },
+        });
+        if (r.count > 0) console.log(`[CRON] pruned ${r.count} ApiAccessLog row(s) older than ${generalDays}d`);
+        if (rp.count > 0) console.log(`[CRON] pruned ${rp.count} payroll ApiAccessLog row(s) older than ${payrollDays}d`);
       } catch (e) {
         console.error("[CRON] ApiAccessLog prune failed", e);
       }

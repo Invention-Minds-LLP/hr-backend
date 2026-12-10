@@ -2,9 +2,12 @@ import { Router } from 'express';
 import * as ctrl from './internship.controller';
 import * as evalCtrl from './internship.evaluation.controller';
 import * as stipendCtrl from './internship.stipend.controller';
-import { authenticateToken } from '../../middleware/authMiddleware';
+import { authenticateToken, requirePermission } from '../../middleware/authMiddleware';
 
 const router = Router();
+
+// Every route here backs the Recruitment → Internship screen only.
+router.use(authenticateToken, requirePermission('recruitment.internships.view'));
 
 router.post('/',authenticateToken, ctrl.createInternship);
 router.get('/',authenticateToken, ctrl.listInternships);

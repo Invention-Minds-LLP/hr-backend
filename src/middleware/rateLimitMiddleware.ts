@@ -1,4 +1,5 @@
 import { Request, Response, NextFunction } from "express";
+import { clientIp } from "../lib/clientIp";
 
 /**
  * Lightweight in-memory rate limiter.
@@ -33,11 +34,8 @@ interface RateLimitOpts {
   keyPrefix?: string;
 }
 
-function getClientIp(req: Request): string {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd) return fwd.split(',')[0].trim();
-  return req.socket?.remoteAddress || 'unknown';
-}
+// req.ip via trust proxy, not the client-writable first X-Forwarded-For entry.
+const getClientIp = clientIp;
 
 export function rateLimit(opts: RateLimitOpts) {
   const { max, windowMs, keyPrefix = 'rl' } = opts;

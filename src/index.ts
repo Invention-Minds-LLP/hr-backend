@@ -71,7 +71,8 @@ import managementRoutes from "./api/management/management.routes";
 import managerRoutes from "./api/manager/manager.routes";
 import moduleUsageRoutes from "./api/module-usage/module-usage.routes";
 import payrollAuditRoutes from "./api/payroll-audit/payroll-audit.routes";
-import { authenticateToken } from "./middleware/authMiddleware";
+import { authenticateToken, apiAuthGate, requirePermission } from "./middleware/authMiddleware";
+import { safeErrors } from "./middleware/safeErrors";
 import { softAuth, accessLogger } from "./middleware/accessLog";
 import { UPLOADS_DIR } from "./lib/fileStorage";
 
@@ -201,15 +202,37 @@ app.use(accessLogger);
 // Scoped to /uploads only — API responses keep helmet's stricter framing rules.
 // NOTE: in production nginx serves /uploads directly, so the same headers must
 // be set there too (see deployment notes) — this covers in-process serving.
-app.use("/uploads", (_req, res, next) => {
+//
+// Only file types that browsers render inertly (PDF, images) may display
+// inline. Anything else — notably .html/.svg/.xml uploaded as a "résumé" —
+// is forced to download and sandboxed, so it can never run script on this
+// origin (stored XSS). `nosniff` stops the browser second-guessing the type.
+const INLINE_UPLOAD_EXT = /\.(pdf|png|jpe?g|gif|webp)$/i;
+app.use("/uploads", (req, res, next) => {
   res.removeHeader("X-Frame-Options");
-  res.setHeader(
-    "Content-Security-Policy",
-    `frame-ancestors 'self' ${allowedOrigins.join(" ")}`,
-  );
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  if (INLINE_UPLOAD_EXT.test(req.path)) {
+    res.setHeader(
+      "Content-Security-Policy",
+      `frame-ancestors 'self' ${allowedOrigins.join(" ")}`,
+    );
+  } else {
+    res.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
+    res.setHeader("Content-Disposition", "attachment");
+  }
   next();
 });
-app.use("/uploads", express.static(UPLOADS_DIR, { fallthrough: false, maxAge: "1d" }));
+app.use("/uploads", express.static(UPLOADS_DIR, { fallthrough: false, maxAge: "1d", dotfiles: "deny", index: false }));
+
+// Default-deny: every /api route needs a session token unless it is on the
+// explicit public list in authMiddleware.ts (login steps, careers page,
+// anonymous incident report, PIP response link). Mounted after the access
+// logger so rejected requests are still recorded.
+app.use("/api", apiAuthGate);
+
+// Strip database / runtime details from error responses (logged server-side
+// with a reference instead). See middleware/safeErrors.ts.
+app.use("/api", safeErrors);
 
 // Routes
 app.use("/api/employees", employeeRoutes);
@@ -285,7 +308,10 @@ app.post("/api/pip-respond/:token", respondViaToken);
 
 // Utility: backfill biometric attendance for one employee across a date range
 import { backfillEmployeeAttendance, runBiometricSync, debugFetchCosec } from "./api/biometric/biometric.controller";
-app.post("/api/biometric/backfill-employee", authenticateToken, async (req, res) => {
+// Biometric admin tools: rewrite attendance (→ payroll) and expose the COSEC
+// device address + every user id. Attendance administrators only.
+const biometricAdmin = requirePermission("admin.attendance.view");
+app.post("/api/biometric/backfill-employee", authenticateToken, biometricAdmin, async (req, res) => {
   try {
     const { employeeCode, fromDate, toDate } = req.body;
     if (!employeeCode || !fromDate || !toDate) {
@@ -317,7 +343,7 @@ app.post("/api/biometric/backfill-employee", authenticateToken, async (req, res)
  * holding the HTTP request open for minutes, this kicks the job off in the
  * background and returns immediately. Watch the server console for progress.
  */
-app.post("/api/biometric/run-sync", authenticateToken, async (req, res) => {
+app.post("/api/biometric/run-sync", authenticateToken, biometricAdmin, async (req, res) => {
   const body = req.body || {};
   const isFinalRun = !!body.isFinalRun;
 
@@ -372,7 +398,7 @@ app.post("/api/biometric/run-sync", authenticateToken, async (req, res) => {
  * `totalRecords` and `presence.foundExact` tells you exactly which filter
  * is dropping the user.
  */
-app.post("/api/biometric/cosec-debug", authenticateToken, async (req, res) => {
+app.post("/api/biometric/cosec-debug", authenticateToken, biometricAdmin, async (req, res) => {
   try {
     const body = req.body || {};
     const date = body.date ? new Date(body.date) : new Date();
@@ -403,6 +429,16 @@ startSchedulers();
 
 // Error handler middleware (optional, but good practice)
 app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+  // Client errors raised by middleware (missing /uploads file → 404, oversized
+  // or malformed body → 413/400) keep their status with a generic message;
+  // they were all reported as 500 before.
+  const status = Number(err?.status || err?.statusCode);
+  if (status >= 400 && status < 500) {
+    return res.status(status).json({ error: status === 404 ? "Not Found" : "Bad Request" });
+  }
+  if (String(err?.message || "").startsWith("CORS blocked origin")) {
+    return res.status(403).json({ error: "Origin not allowed" });
+  }
   console.error(err.stack);
   res.status(500).json({ error: "Internal Server Error" });
 });

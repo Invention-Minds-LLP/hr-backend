@@ -39,7 +39,10 @@ export async function resolveStatutoryRates(
       pfEmployerRate: config.pfEmployerRate,
       pfWageCeiling: config.pfWageCeiling,
       pfCapAtCeiling: config.pfCapAtCeiling,
+      pfEmployerCapAtCeiling: config.pfEmployerCapAtCeiling ?? false,
       pfAdminChargeRate: config.pfAdminChargeRate,
+      pfAdminMinCharge: config.pfAdminMinCharge ?? LEGACY_DEFAULT_RATES.pfAdminMinCharge,
+      pfAdminMinChargeInactive: config.pfAdminMinChargeInactive ?? LEGACY_DEFAULT_RATES.pfAdminMinChargeInactive,
       edliRate: config.edliRate,
       epsRate: config.epsRate,
 

@@ -19,7 +19,12 @@ export interface StatutoryRates {
   pfEmployerRate: number;
   pfWageCeiling: number;
   pfCapAtCeiling: boolean;
+  /** Employee PF on full basic, employer share capped. Ignored when pfCapAtCeiling. */
+  pfEmployerCapAtCeiling: boolean;
   pfAdminChargeRate: number;
+  /// Establishment-level monthly minimum admin charge (contributing / inactive).
+  pfAdminMinCharge: number;
+  pfAdminMinChargeInactive: number;
   edliRate: number;
   epsRate: number;
 
@@ -72,6 +77,8 @@ const positive = (n: number) => (Number.isFinite(n) && n > 0 ? n : 0);
  *  even when the company has the component enabled. */
 export interface EmployeeStatutoryFlags {
   pfApplicable: boolean;
+  /** EPS member. False → the employer's whole share stays in EPF (A/c 1). */
+  epsApplicable?: boolean;
   esiApplicable: boolean;
   ptApplicable: boolean;
 }
@@ -118,10 +125,49 @@ export interface StatutoryResult {
   totalEmployerCost: number;
 }
 
-/** PF wage = earned basic, optionally restricted to the statutory ceiling. */
+/** PF wage = earned basic, optionally restricted to the statutory ceiling.
+ *  This is the EPF wage — the employee contribution is computed on it. */
 export function pfWageFor(earnedBasic: number, rates: StatutoryRates): number {
   const basic = positive(earnedBasic);
   return rates.pfCapAtCeiling ? Math.min(basic, positive(rates.pfWageCeiling)) : basic;
+}
+
+/** Wage the employer share is computed on: the PF wage, additionally capped
+ *  when the company restricts only the employer contribution. */
+export function pfEmployerWageFor(earnedBasic: number, rates: StatutoryRates): number {
+  const wage = pfWageFor(earnedBasic, rates);
+  return rates.pfEmployerCapAtCeiling ? Math.min(wage, positive(rates.pfWageCeiling)) : wage;
+}
+
+/**
+ * Basic actually earned in a month after LOP. PF is due on wages EARNED, so
+ * every PF figure — payslip, ECR, working sheets — must start from this, never
+ * from the full-month basic. Payslips without stored working days (legacy)
+ * are treated as unprorated.
+ */
+export function earnedBasicFor(basic: number, workingDays: number, lopDays: number): number {
+  const full = positive(basic);
+  if (!(workingDays > 0)) return full;
+  return round2(full - positive(lopDays) * (full / workingDays));
+}
+
+/**
+ * PF admin charges payable by the establishment for a month.
+ *
+ * The per-employee 0.5% is only the starting point: EPFO levies a monthly
+ * minimum per establishment — the higher figure when at least one member
+ * contributed, the lower one when none did. Summing the per-employee charges
+ * alone under-states the challan for a small establishment.
+ */
+export function pfAdminChargeForEstablishment(
+  summedCharges: number,
+  contributingMembers: number,
+  rates: StatutoryRates,
+): number {
+  const floor = contributingMembers > 0
+    ? positive(rates.pfAdminMinCharge)
+    : positive(rates.pfAdminMinChargeInactive);
+  return round2(Math.max(positive(summedCharges), floor));
 }
 
 /** Professional tax for a month, from the configured slabs. */
@@ -183,17 +229,27 @@ export function computeStatutory(input: StatutoryInput): StatutoryResult {
   const pfOn = rates.pfEnabled && flags.pfApplicable;
   const pfWage = pfOn ? pfWageFor(earnedBasic, rates) : 0;
 
-  const pfEmployee = pfOn ? round2(pfWage * (rates.pfEmployeeRate / 100)) : 0;
-  const pfEmployerTotal = pfOn ? round2(pfWage * (rates.pfEmployerRate / 100)) : 0;
+  const pfEmployerWage = pfOn ? pfEmployerWageFor(earnedBasic, rates) : 0;
 
-  // The employer 12% splits: 8.33% to the pension fund, but only on wage up to
-  // the ceiling; the balance stays in PF. Needed for the ECR file.
-  const epsWage = Math.min(pfWage, positive(rates.pfWageCeiling));
-  const epsEmployer = pfOn ? round2(epsWage * (rates.epsRate / 100)) : 0;
+  const pfEmployee = pfOn ? round2(pfWage * (rates.pfEmployeeRate / 100)) : 0;
+  const pfEmployerTotal = pfOn ? round2(pfEmployerWage * (rates.pfEmployerRate / 100)) : 0;
+
+  // EDLI and admin charges are always reckoned on wage up to the ceiling, even
+  // when PF itself is contributed on more (EPFO's own illustration for a 35,000
+  // wage puts both at 0.5% of 25,000, not of 35,000).
+  const ceilingWage = Math.min(pfEmployerWage, positive(rates.pfWageCeiling));
+
+  // The employer 12% splits: 8.33% to the pension fund on wage up to the
+  // ceiling, the balance to PF. A member outside EPS — wages already above the
+  // ceiling when they joined, or when the ceiling changed — has no pension
+  // share at all, and the whole 12% stays in A/c 1.
+  const epsOn = pfOn && flags.epsApplicable !== false;
+  const epsWage = epsOn ? ceilingWage : 0;
+  const epsEmployer = epsOn ? round2(epsWage * (rates.epsRate / 100)) : 0;
   const pfEmployer = round2(Math.max(0, pfEmployerTotal - epsEmployer));
 
-  const pfAdminCharges = pfOn ? round2(pfWage * (rates.pfAdminChargeRate / 100)) : 0;
-  const edliCharges = pfOn ? round2(epsWage * (rates.edliRate / 100)) : 0;
+  const pfAdminCharges = pfOn ? round2(ceilingWage * (rates.pfAdminChargeRate / 100)) : 0;
+  const edliCharges = pfOn ? round2(ceilingWage * (rates.edliRate / 100)) : 0;
 
   // ── ESI ─────────────────────────────────────────────────────────────────────
   // Eligibility is tested on the full-month gross: an employee who dips below
@@ -281,7 +337,10 @@ export const LEGACY_DEFAULT_RATES: StatutoryRates = {
   pfEmployerRate: 12,
   pfWageCeiling: 15000,
   pfCapAtCeiling: false,
+  pfEmployerCapAtCeiling: false,
   pfAdminChargeRate: 0.5,
+  pfAdminMinCharge: 500,
+  pfAdminMinChargeInactive: 75,
   edliRate: 0.5,
   epsRate: 8.33,
 

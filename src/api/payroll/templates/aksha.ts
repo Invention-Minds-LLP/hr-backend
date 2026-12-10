@@ -5,14 +5,17 @@ import { professionalTaxFor, pfWageFor, PtSlab } from '../calc/statutory';
 // ─── AKSHA-style salary register ──────────────────────────────────────────────
 // Flat finalized "salary sheet" handed to accounts/audit. Gross-based (no CTC).
 // Conventions verified from the reference sheet:
-//   • Prorate base = fixed 31 (full attendance = 31 units; payable = 31 − LOP).
-//   • PF = min(basic, 15000) × 12%  (flat ₹1,800 ceiling).
+//   • Prorate base = the payslip's working days (company basis). The reference
+//     sheet used a fixed 31 — configure that company as Fixed days = 31.
+//   • PF = employee rate × PF wage on the basic EARNED this month (after LOP).
+//     The wage is capped at the ceiling (₹15,000 → ₹1,800 at 12%) only when the
+//     company's statutory config restricts PF to the ceiling; otherwise full.
 //   • ESIC = 0.75% × earned gross, only when ≤ ₹21,000.
 //   • Components: Basic&DA / HRA / Conv(=travel) / Mad(=medical) / Edu(=other+special).
 //   • Deductions: Hostel / Sundry(=other) / Salary-Adv(=advance) / PF / ESIC / PT.
 // Snapshot-only (a finalized record, not an input template).
 
-const DIV = 31; // AKSHA proration divisor — a full month is 31 units
+const DIV = 31; // legacy divisor, only for payslips that predate stored working days
 
 
 
@@ -28,9 +31,10 @@ function compute(ctx: RowCtx): Record<string, number> {
 
   const lopDays = ps?.lopDays ?? 0;
   const leave = ps?.leaveDays ?? 0;
-  const presentTotal = Math.max(0, DIV - lopDays); // 31-based payable days
+  const div = ps?.workingDays || DIV;
+  const presentTotal = Math.max(0, div - lopDays); // payable days
   const present = round2(Math.max(0, presentTotal - leave));
-  const salEarns = round2(salary * presentTotal / DIV);
+  const salEarns = round2(salary * presentTotal / div);
 
   const otHours = ps?.overtimeHours ?? 0;
   const otAmount = round2(ps?.overtimePay ?? 0);
@@ -43,7 +47,8 @@ function compute(ctx: RowCtx): Record<string, number> {
   // Live rates rather than literals — editing the statutory config used to have
   // no effect on this sheet at all.
   const pfOn = sal.pfApplicable && rates.pfEnabled;
-  const pf = pfOn ? round2(pfWageFor(basic, rates) * (rates.pfEmployeeRate / 100)) : 0;
+  const earnedBasic = round2(basic * presentTotal / div);
+  const pf = pfOn ? round2(pfWageFor(earnedBasic, rates) * (rates.pfEmployeeRate / 100)) : 0;
   const esiOn = sal.esiApplicable && rates.esiEnabled && salEarns <= rates.esiWageLimit;
   const esic = esiOn ? round2(salEarns * (rates.esiEmployeeRate / 100)) : 0;
   const pt = sal.ptApplicable && rates.ptEnabled
@@ -86,7 +91,7 @@ const COLS: ColDef[] = [
 
 export const akshaTemplate: SheetTemplate = {
   id: 'aksha-salary-register',
-  label: 'Salary Register (flat, gross-based, 31-day)',
+  label: 'Salary Register (flat, gross-based)',
   sheetName: 'Salary Sheet',
   modes: ['snapshot'],
   freezeCols: 3,

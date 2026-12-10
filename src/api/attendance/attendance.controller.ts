@@ -477,7 +477,12 @@ function combineDateAndTime(base: Date, t: Date) {
 
 export const approveAttendance = async (req: Request, res: Response) => {
   try {
-    const { attendanceId, decision, hrId, rejectReason, date, employeeId } = req.body;
+    const { attendanceId, decision, rejectReason, date, employeeId } = req.body;
+    // Recorded approver is the caller, not a body field.
+    const hrId = Number((req as any).user?.empId ?? 0);
+    if (Number(employeeId) === hrId) {
+      return res.status(403).json({ message: "You cannot approve your own attendance" });
+    }
 
     if (!decision || !hrId)
       return res.status(400).json({ message: "Missing required fields" });
@@ -486,6 +491,14 @@ export const approveAttendance = async (req: Request, res: Response) => {
 
     // CASE 1: attendance exists → update
     if (attendanceId) {
+      const existing = await prisma.attendance.findUnique({
+        where: { id: Number(attendanceId) },
+        select: { employeeId: true },
+      });
+      if (!existing) return res.status(404).json({ message: "Attendance not found" });
+      if (existing.employeeId === hrId) {
+        return res.status(403).json({ message: "You cannot approve your own attendance" });
+      }
       const updateData: any = {
         attendanceApproval: decision,
         approvedBy: hrId,

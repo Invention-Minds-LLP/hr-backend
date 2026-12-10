@@ -1,5 +1,5 @@
 import { Request, Response } from 'express';
-import XLSX from 'xlsx';
+import { buildXlsx } from '../../lib/excel';
 import { prisma } from '../../lib/prisma';
 
 // All dates in this export module render in IST (Asia/Kolkata). Using
@@ -37,31 +37,25 @@ function sendExcel(
   headers: string[],
   rows: (string | number | boolean | null | undefined)[][]
 ): void {
-  const wb = XLSX.utils.book_new();
-  const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
-  XLSX.utils.book_append_sheet(wb, ws, 'Data');
-  const buf: Buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
-  res.setHeader(
-    'Content-Type',
-    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-  );
-  res.setHeader('Content-Disposition', `attachment; filename="${filename}.xlsx"`);
-  res.send(buf);
+  sendMultiSheetExcel(res, filename, [{ name: 'Data', headers, rows }]);
 }
 
+// Callers are synchronous (fire and return), so the async build and its
+// errors are handled here rather than left as an unhandled rejection.
 function sendMultiSheetExcel(res: Response, filename: string, sheets: SheetData[]): void {
-  const wb = XLSX.utils.book_new();
-  for (const sheet of sheets) {
-    const ws = XLSX.utils.aoa_to_sheet([sheet.headers, ...sheet.rows]);
-    XLSX.utils.book_append_sheet(wb, ws, sheet.name);
-  }
-  const buf: Buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
-  res.setHeader(
-    'Content-Type',
-    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-  );
-  res.setHeader('Content-Disposition', `attachment; filename="${filename}.xlsx"`);
-  res.send(buf);
+  buildXlsx(sheets.map((s) => ({ name: s.name, rows: [s.headers, ...s.rows] })))
+    .then((buf) => {
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      );
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}.xlsx"`);
+      res.send(buf);
+    })
+    .catch((e) => {
+      console.error('Excel export failed:', e);
+      if (!res.headersSent) res.status(500).json({ error: 'Export failed' });
+    });
 }
 
 async function getEmployeeMap(): Promise<Map<number, string>> {

@@ -1,6 +1,7 @@
 import { Request, Response } from "express";
 import { prisma } from "../../lib/prisma";
 import { get } from "http";
+import { compOffExpiryFor } from "../../services/comOff.service";
 
 export const getCompOffCredits = async (req: Request, res: Response) => {
   try {
@@ -103,17 +104,24 @@ export const getCompOffCredits = async (req: Request, res: Response) => {
 
 export const createCompOff = async (req: Request, res: Response) => {
   try {
-    const { employeeId, workDate, expiryDate, grantedBy, grantReason } = req.body;
+    const { employeeId, workDate, expiryDate, grantReason } = req.body;
+    // The granter is the caller, not a body field.
+    const grantedBy = Number((req as any).user?.empId ?? 0) || null;
 
     if (!employeeId || !workDate) {
       return res.status(400).json({ error: "employeeId and workDate are required" });
+    }
+    if (grantedBy && Number(employeeId) === grantedBy) {
+      return res.status(403).json({ error: "You cannot grant comp-off to yourself" });
     }
 
     const credit = await prisma.compOffCredit.create({
       data: {
         employeeId: Number(employeeId),
         workDate: new Date(workDate),
-        expiryDate: expiryDate ? new Date(expiryDate) : new Date(new Date(workDate).setMonth(new Date(workDate).getMonth() + 3)),
+        // One validity rule for every path that issues a credit — this used to
+        // default to three months, outliving an earned credit for the same day.
+        expiryDate: expiryDate ? new Date(expiryDate) : compOffExpiryFor(new Date(workDate)),
         isManualGrant: true,
         grantedBy: grantedBy ? Number(grantedBy) : null,
         grantReason: grantReason || null,

@@ -3832,6 +3832,8 @@ type AdherenceCell = {
   checkIn: string;
   note: string | null;
   leaveType?: string | null;
+  /** Approved permission(s) that day, e.g. "10:00–11:00" or "Full day". */
+  permission?: string | null;
 };
 
 type AdherenceRow = {
@@ -3907,6 +3909,34 @@ async function buildShiftAdherenceReport(month: number, year: number): Promise<A
       },
     })
   : [];
+
+  // Approved permissions (short time off within a day) — shown on top of the
+  // day's cell so HR can see whether a late/early timing was covered.
+  const permissions = empIds.length
+    ? await prisma.permissionRequest.findMany({
+        where: {
+          employeeId: { in: empIds },
+          status: 'APPROVED',
+          cancelledAt: null,
+          day: { gte: start, lt: end },
+        },
+        select: { employeeId: true, day: true, startTime: true, endTime: true, timing: true, permissionType: true },
+        orderBy: { startTime: 'asc' },
+      })
+    : [];
+  const permissionByKey = new Map<string, { range: string[]; detail: string[] }>();
+  for (const p of permissions) {
+    const key = `${p.employeeId}_${isoLocalDate(p.day)}`;
+    const range = p.startTime && p.endTime
+      ? `${hhmm(p.startTime)}–${hhmm(p.endTime)}`
+      : p.timing === 'FULLDAY' ? 'Full day' : p.timing === 'HALFDAY' ? 'Half day' : 'Time not set';
+    const type = p.permissionType ? ` (${p.permissionType.charAt(0)}${p.permissionType.slice(1).toLowerCase()})` : '';
+    const entry = permissionByKey.get(key) ?? { range: [], detail: [] };
+    entry.range.push(range);
+    entry.detail.push(`${range}${type}`);
+    permissionByKey.set(key, entry);
+  }
+
   // Shift templates for nearest-match, grouped by department (fallback: all).
   const templates = await prisma.shiftTemplate.findMany({
     select: { id: true, name: true, shiftType: true, startTime: true, departments: { select: { id: true } } },
@@ -4041,6 +4071,15 @@ for (const leave of leaves) {
       return base;
     });
 
+    // Permission is shown in addition to whatever the day already shows.
+    for (const c of cells) {
+      const p = permissionByKey.get(`${emp.id}_${c.iso}`);
+      if (!p) continue;
+      c.permission = p.range.join(', ');
+      const pNote = `Permission: ${p.detail.join(', ')}`;
+      c.note = c.note ? `${c.note} · ${pNote}` : pNote;
+    }
+
     return {
       employeeId: emp.id,
       employeeCode: emp.employeeCode ?? null,
@@ -4075,6 +4114,7 @@ const MISMATCH_FILL = 'FFFDEBD0';
 const NOSHIFT_FILL = 'FFF4F6F7';
 const LEAVE_FILL = 'FFFCF3CF';
 const TXT_LEAVE = 'FF9A7D0A';
+const TXT_PERMISSION = 'FF6C3483';
 
 // Excel — colour-coded adherence grid + a salary-input "Worked-shift days" sheet.
 export const exportShiftAdherenceReport = async (req: Request, res: Response) => {
@@ -4204,6 +4244,15 @@ export const exportShiftAdherenceReport = async (req: Request, res: Response) =>
           cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: EMPTY_FILL } };
           cell.value = '';
         }
+
+        // Approved permission: extra purple line under the day's content.
+        if (c.permission) {
+          const pRun = { text: `P ${c.permission}`, font: { bold: true, size: 7, color: { argb: TXT_PERMISSION } } };
+          const v: any = cell.value;
+          cell.value = v && typeof v === 'object' && Array.isArray(v.richText)
+            ? { richText: [...v.richText, { ...pRun, text: `\n${pRun.text}` }] }
+            : { richText: [pRun] };
+        }
       });
 
       const s = row.summary;
@@ -4214,7 +4263,7 @@ export const exportShiftAdherenceReport = async (req: Request, res: Response) =>
         cell.font = { size: 9, bold: isMismatch, color: { argb: isMismatch ? TXT_RED : TXT_DARK } };
         cell.alignment = { vertical: 'middle', horizontal: 'center' };
       });
-      sheet.getRow(r).height = 30;
+      sheet.getRow(r).height = row.cells.some(c => c.permission) ? 42 : 30;
       r++;
     }
 
@@ -4270,8 +4319,9 @@ export const exportShiftAdherenceReport = async (req: Request, res: Response) =>
     addLegend(7, 'WO', WEEKOFF_FILL, 'Week off', TXT_MUTED);
     addLegend(8, 'H', HOLIDAY_FILL, 'Holiday', HOL_HEADER_FILL);
     addLegend(9, 'CL / SL / …', LEAVE_FILL, 'On approved leave — cell shows the leave type', TXT_LEAVE);
-    legend.getCell(11, 1).value = 'Sheet "Worked-shift days" = days each employee actually worked per shift type (salary input).';
-    legend.getCell(11, 1).font = { italic: true, size: 9, color: { argb: TXT_DARK } };
+    addLegend(10, 'P 10:00–11:00', 'FFFFFFFF', 'Approved permission that day — from / to time (shown under the day)', TXT_PERMISSION);
+    legend.getCell(12, 1).value = 'Sheet "Worked-shift days" = days each employee actually worked per shift type (salary input).';
+    legend.getCell(12, 1).font = { italic: true, size: 9, color: { argb: TXT_DARK } };
 
     const fileName = `shift-adherence-${data.monthLabel.replace(/\s+/g, '-').toLowerCase()}.xlsx`;
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');

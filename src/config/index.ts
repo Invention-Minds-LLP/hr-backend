@@ -347,6 +347,9 @@ export const config = {
     bruteForceThreshold: int("SECURITY_BRUTEFORCE_THRESHOLD", 10),
     // Days to keep ApiAccessLog rows; a daily cron prunes older rows.
     retentionDays: int("ACCESS_LOG_RETENTION_DAYS", 90),
+    // Payroll requests and screen visits (the payroll access audit) are kept
+    // longer than the rest. Never shorter than retentionDays.
+    payrollRetentionDays: int("PAYROLL_LOG_RETENTION_DAYS", 365),
 
     // ── DPDP controls (see src/lib/accountSecurity.ts) ──
     // Google Authenticator at web login for these departments (matched by
@@ -387,6 +390,11 @@ export const config = {
     // phone → identity confirmation → email OTP, with no phone OTP sent.
     // Default false (JMRH keeps phone OTP).
     skipPhoneOtp: bool("MOBILE_SKIP_PHONE_OTP", false),
+    // Require the Google Authenticator code at mobile login for the staff who
+    // need it on the web (HR / Management / Operations — requiresMfa). Leave
+    // false until the app build with the Authenticator field is live in the
+    // stores; until then the code is checked when sent but not required.
+    mobileMfaEnforced: bool("MOBILE_MFA_ENFORCED", false),
   },
 } as const;
 

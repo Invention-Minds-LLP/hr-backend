@@ -3,6 +3,7 @@ import { Request, Response } from "express";
 // const prisma = new PrismaClient();
 import { prisma } from "../../lib/prisma";
 import { config } from "../../config";
+import { clientIp } from "../../lib/clientIp";
 import { UserAuthService } from "../../services/employee.service";
 const userAuthService = new UserAuthService();
 import { otpService } from "../../services/otp.service";
@@ -25,16 +26,32 @@ import {
   signAccessToken,
   validateRefreshToken,
 } from "./auth.helpers";
-import { getEmployeeAccess } from "../../lib/employeeAccess";
+import { getEmployeeAccess, revokeEmployeeAccess } from "../../lib/employeeAccess";
+import { hasPermission } from "../../middleware/authMiddleware";
+import crypto from "crypto";
 import {
   SecurityError,
   canResetMfa,
   getMfaSetup,
+  isDefaultPassword,
+  lockoutMinutesLeft,
+  maskEmail,
+  newPasswordProblem,
   readChallenge,
+  readFirstLoginToken,
   requiresMfa,
+  sendEmailOtp as sendAccountEmailOtp,
   signChallenge,
+  signFirstLoginToken,
+  verifyEmailOtp,
   verifyMfaCode,
 } from "../../lib/accountSecurity";
+
+/** One message for unknown account and wrong password, so logins can't be used to find accounts. */
+const BAD_LOGIN = "Invalid employee code or password";
+
+/** 6-digit login code from a cryptographic source (Math.random is predictable). */
+const newOtp = () => String(crypto.randomInt(100000, 1000000));
 
 // REGISTER / CREATE USER (linked to Employee)
 export const createUser = async (req: Request, res: Response) => {
@@ -117,36 +134,60 @@ export const loginUser = async (req: Request, res: Response) => {
   const ipAddress = getClientIp(req);
   const userAgent = req.headers["user-agent"] || undefined;
   try {
-    const { employeeCode, password } = req.body;
+    const { employeeCode, password } = req.body ?? {};
+    if (typeof employeeCode !== "string" || typeof password !== "string" || !employeeCode || !password) {
+      return res.status(400).json({ error: "Employee code and password are required" });
+    }
 
     const user = await prisma.user.findUnique({
       where: { employeeCode },
       include: { employee: true }
     });
 
-
-
     const employee = await prisma.employee.findUnique({
       where: { employeeCode },
       select: LOGIN_EMPLOYEE_SELECT
     })
 
+    // Same answer for "no such employee", "no login" and "wrong password".
+    if (!employee || !user) return res.status(401).json({ error: BAD_LOGIN });
 
-    if (!employee) return res.status(404).json({ error: "Employee not found" });
+    const locked = await lockoutMinutesLeft(user.id);
+    if (locked > 0) {
+      return res.status(429).json({ error: `Too many failed attempts. Try again in ${locked} minute${locked === 1 ? "" : "s"}.` });
+    }
 
+    const validPassword = await bcrypt.compare(password, user.passwordHash);
+
+    // Only failures are logged here. A success row is written when a session
+    // is actually issued: logging the password step as a success would reset
+    // the lockout count and give unlimited authenticator guesses to anyone
+    // who knows the password.
+    if (!validPassword) {
+      await prisma.loginHistory.create({
+        data: { userId: user.id, ipAddress, userAgent, success: false }
+      }).catch(() => { });
+      return res.status(401).json({ error: BAD_LOGIN });
+    }
+
+    // Status is only revealed to someone who already knows the password.
     if (employee.employmentStatus !== "ACTIVE" && employee.employmentStatus !== "NOTICE_PERIOD") {
       return res.status(403).json({ error: "Your account is inactive. Please contact HR." });
     }
 
-    if (!user) return res.status(404).json({ error: "User not found" });
-
-    const validPassword = await bcrypt.compare(password, user.passwordHash);
-
-    await prisma.loginHistory.create({
-      data: { userId: user.id, ipAddress, userAgent, success: !!validPassword }
-    }).catch(() => { });
-
-    if (!validPassword) return res.status(401).json({ error: "Invalid password" });
+    // The employee-code default never opens a session: it only starts account
+    // activation (emailed code + new password). Anyone can guess an employee
+    // code, so whoever logs in first must prove they own the email on file.
+    if (isDefaultPassword(password, user.employeeCode)) {
+      const email = user.employee?.email?.trim();
+      if (!email) {
+        return res.status(403).json({ error: "No email is on file for your account. Please contact HR to activate it." });
+      }
+      await sendAccountEmailOtp(user.id, "first_login", email);
+      return res.json({
+        firstLogin: { token: signFirstLoginToken(user.id), email: maskEmail(email) }
+      });
+    }
 
     // HR / Management / Operations: the password alone is not a session. Hand
     // back a 10-minute challenge; /users/login/mfa exchanges it + the Google
@@ -164,8 +205,75 @@ export const loginUser = async (req: Request, res: Response) => {
 
     return res.json(await issueWebSession(req, res, user, employee));
   } catch (error) {
+    if (error instanceof SecurityError) return res.status(error.status).json({ error: error.message });
     console.error(error);
     res.status(500).json({ error: "Login failed" });
+  }
+};
+
+/**
+ * First login, step 2 — POST /users/login/first-password
+ *   { token, otp, newPassword } -> MFA challenge or session.
+ * The emailed code proves the person owns the account; the new password
+ * replaces the employee-code default. Existing sessions are ended.
+ */
+export const firstLoginSetPassword = async (req: Request, res: Response) => {
+  try {
+    const userId = readFirstLoginToken(req.body?.token);
+    const user = await prisma.user.findUnique({ where: { id: userId } });
+    if (!user) return res.status(401).json({ error: "Your login session has expired. Please sign in again." });
+
+    const employee = await prisma.employee.findUnique({
+      where: { employeeCode: user.employeeCode },
+      select: LOGIN_EMPLOYEE_SELECT
+    });
+    if (!employee || (employee.employmentStatus !== "ACTIVE" && employee.employmentStatus !== "NOTICE_PERIOD")) {
+      return res.status(403).json({ error: "Your account is inactive. Please contact HR." });
+    }
+
+    const problem = newPasswordProblem(req.body?.newPassword, user.employeeCode);
+    if (problem) return res.status(400).json({ error: problem });
+
+    await verifyEmailOtp(user.id, "first_login", req.body?.otp);
+
+    await prisma.user.update({
+      where: { id: user.id },
+      data: { passwordHash: await bcrypt.hash(String(req.body.newPassword), 10) }
+    });
+    await prisma.refreshToken.updateMany({ where: { userId: user.id, revokedAt: null }, data: { revokedAt: new Date() } });
+
+    // Same continuation as a normal password login.
+    if (requiresMfa({ departmentId: employee.departmentId, roleId: employee.roleId, departmentName: employee.Department?.name })) {
+      const step = user.totpEnabledAt ? 'mfa' : 'mfa_setup';
+      return res.json({
+        challenge: {
+          token: signChallenge(user.id),
+          step,
+          mfaSetup: step === 'mfa_setup' ? await getMfaSetup(user) : undefined,
+        }
+      });
+    }
+    return res.json(await issueWebSession(req, res, user, employee));
+  } catch (error) {
+    if (error instanceof SecurityError) return res.status(error.status).json({ error: error.message });
+    console.error(error);
+    res.status(500).json({ error: "Could not set your password" });
+  }
+};
+
+/** First login — POST /users/login/first-password/resend { token } -> new emailed code. */
+export const firstLoginResendCode = async (req: Request, res: Response) => {
+  try {
+    const userId = readFirstLoginToken(req.body?.token);
+    const user = await prisma.user.findUnique({ where: { id: userId }, include: { employee: { select: { email: true } } } });
+    const email = user?.employee?.email?.trim();
+    if (!user || !email) return res.status(401).json({ error: "Your login session has expired. Please sign in again." });
+    await sendAccountEmailOtp(user.id, "first_login", email);
+    return res.json({ email: maskEmail(email) });
+  } catch (error) {
+    if (error instanceof SecurityError) return res.status(error.status).json({ error: error.message });
+    console.error(error);
+    res.status(500).json({ error: "Could not send the code" });
   }
 };
 
@@ -177,6 +285,11 @@ export const loginMfa = async (req: Request, res: Response) => {
     const userId = readChallenge(req.body?.challenge);
     const user = await prisma.user.findUnique({ where: { id: userId } });
     if (!user) return res.status(401).json({ error: "Your login session has expired. Please sign in again." });
+
+    const locked = await lockoutMinutesLeft(user.id);
+    if (locked > 0) {
+      return res.status(429).json({ error: `Too many failed attempts. Try again in ${locked} minute${locked === 1 ? "" : "s"}.` });
+    }
 
     const employee = await prisma.employee.findUnique({
       where: { employeeCode: user.employeeCode },
@@ -265,6 +378,11 @@ async function issueWebSession(
     setRefreshCookie(res, refreshRaw, req);
     issueCsrfCookie(res, req);
 
+    // The one place a web login is recorded as successful (see loginUser).
+    await prisma.loginHistory.create({
+      data: { userId: user.id, ipAddress: getClientIp(req), userAgent: req.headers["user-agent"] || undefined, success: true }
+    }).catch(() => { });
+
     // Update last login
     await prisma.user.update({
       where: { id: user.id },
@@ -296,10 +414,8 @@ async function employeeNeedsMfa(employeeCode: string): Promise<boolean> {
   return !!emp && requiresMfa({ departmentId: emp.departmentId, roleId: emp.roleId, departmentName: emp.Department?.name });
 }
 
-const getClientIp = (req: Request) => {
-  const xfwd = (req.headers["x-forwarded-for"] as string) || "";
-  return (xfwd.split(",")[0] || req.ip || req.socket.remoteAddress || "").trim();
-};
+// req.ip via trust proxy, not the client-writable first X-Forwarded-For entry.
+const getClientIp = clientIp;
 
 
 // SELF-SERVE RESET (requires logged-in user & current password)
@@ -324,10 +440,29 @@ export const resetMyPassword = async (req: Request, res: Response) => {
     const user = await prisma.user.findUnique({ where: { id: authUserId } });
     if (!user) return res.status(404).json({ error: "User not found" });
 
+    const problem = newPasswordProblem(newPassword, user.employeeCode);
+    if (problem) return res.status(400).json({ error: problem });
+
+    // Clients updated after the security review send the current password;
+    // when they do, it must match. (Older mobile builds don't send it.)
+    const { currentPassword } = req.body;
+    if (currentPassword !== undefined) {
+      const ok = typeof currentPassword === "string" && await bcrypt.compare(currentPassword, user.passwordHash);
+      if (!ok) return res.status(400).json({ error: "Your current password is incorrect" });
+    }
+
     const newHash = await bcrypt.hash(newPassword, 10);
     await prisma.user.update({
       where: { id: user.id },
       data: { passwordHash: newHash }
+    });
+
+    // Sign out every other session (other browsers, phones). The web session
+    // making this request keeps its refresh cookie.
+    const current = await validateRefreshToken(readCookie(req, REFRESH_COOKIE));
+    await prisma.refreshToken.updateMany({
+      where: { userId: user.id, revokedAt: null, ...(current ? { id: { not: current.id } } : {}) },
+      data: { revokedAt: new Date() }
     });
 
     res.json({ message: "Password updated successfully" });
@@ -352,14 +487,37 @@ export const adminResetPassword = async (req: Request, res: Response) => {
       return res.status(400).json({ error: "userId and newPassword are required" });
     }
 
+    if (String(newPassword).length < 8) {
+      return res.status(400).json({ error: "New password must be at least 8 characters" });
+    }
+
     const user = await prisma.user.findUnique({ where: { id: Number(userId) } });
     if (!user) return res.status(404).json({ error: "User not found" });
+
+    // Any HR-department member could reset the HR Manager's or Management's
+    // password and take over their account. Those targets now need the HR
+    // Manager's own grant (Role Permissions).
+    const target = await prisma.employee.findUnique({
+      where: { employeeCode: user.employeeCode },
+      select: { id: true, roleId: true },
+    });
+    const privilegedTarget = target && [1, 4].includes(Number(target.roleId));
+    if (privilegedTarget && !(await hasPermission(req as any, "masters.permissions.manage"))) {
+      return res.status(403).json({ error: "Only the HR Manager can reset this user's password" });
+    }
 
     const newHash = await bcrypt.hash(newPassword, 10);
     await prisma.user.update({
       where: { id: user.id },
       data: { passwordHash: newHash }
     });
+
+    // Sign the user out everywhere, so whoever held the old password (or a
+    // stolen session) loses access at once.
+    if (target) {
+      await revokeEmployeeAccess(target.id, "password reset by admin").catch((e) =>
+        console.error("[adminResetPassword] session revoke failed:", e));
+    }
 
     res.json({ message: `Password reset for user ${user.username}` });
   } catch (e) {
@@ -473,7 +631,7 @@ export const loginCandidate = async (req: Request, res: Response) => {
       return res.status(401).json({ error: "Invalid credentials" });
     }
 
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
+    const otp = newOtp();
     await otpService.generate(candidateOtpKey(candidate.email), otp);
 
     try {
@@ -556,11 +714,31 @@ export const verifyCandidateOtp = async (req: Request, res: Response) => {
 
 export const loginInit = async (req: Request, res: Response) => {
   try {
-    const { empId, password } = req.body;
+    const { empId, password } = req.body ?? {};
+    if (typeof empId !== 'string' || typeof password !== 'string') {
+      return res.status(400).json({ message: 'Employee code and password are required' });
+    }
+
+    const known = await prisma.user.findUnique({ where: { employeeCode: empId }, select: { id: true } });
+    if (known) {
+      const locked = await lockoutMinutesLeft(known.id);
+      if (locked > 0) return res.status(429).json({ message: `Too many failed attempts. Try again in ${locked} minutes.` });
+    }
 
     const user = await userAuthService.validateCredentials(empId, password);
+    // Failures only: a password-step success must not reset the lockout count
+    // (it would let a known password unlock unlimited second-factor guesses).
+    if (known && !user) {
+      await prisma.loginHistory.create({
+        data: { userId: known.id, ipAddress: getClientIp(req), userAgent: req.headers["user-agent"] || undefined, success: false }
+      }).catch(() => { });
+    }
     if (!user) {
       return res.status(401).json({ message: 'Invalid credentials' });
+    }
+    // The default password must be replaced on the web first (emailed code).
+    if (isDefaultPassword(password, user.employeeCode)) {
+      return res.status(403).json({ message: 'Please sign in on the web portal once to activate your account.' });
     }
 
     // This SMS path issues a session without Google Authenticator, so it is
@@ -574,7 +752,7 @@ export const loginInit = async (req: Request, res: Response) => {
       return res.status(400).json({ message: 'Phone number not found' });
     }
 
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
+    const otp = newOtp();
 
     await otpService.generate(empId, otp);
 
@@ -736,9 +914,11 @@ export const logout = async (req: Request, res: Response) => {
   try {
     const { refreshToken } = req.body ?? {};
 
-    if (refreshToken) {
-      // Mobile path — raw token, hard delete as before.
-      await prisma.refreshToken.deleteMany({ where: { token: refreshToken } });
+    if (typeof refreshToken === 'string' && refreshToken) {
+      // Mobile path. Tokens are stored hashed now; rows minted before that
+      // still hold the raw value, so match either.
+      const hashed = crypto.createHash('sha256').update(refreshToken).digest('hex');
+      await prisma.refreshToken.deleteMany({ where: { token: { in: [refreshToken, hashed] } } });
     }
 
     const cookieRaw = readCookie(req, REFRESH_COOKIE);

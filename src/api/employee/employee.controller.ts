@@ -3,6 +3,7 @@ import { PrismaClient } from "@prisma/client";
 import { revokeEmployeeAccess } from "../../lib/employeeAccess";
 import { withEmployeeScope, guardInScope, isViewerGlobal, resolveScope } from "../../lib/dataScope";
 import type { AuthenticatedRequest } from "../../middleware/authMiddleware";
+import { hasPermission } from "../../middleware/authMiddleware";
 import { buildEmployeeDiff, auditCtxFromReq } from "../../lib/employeeAudit";
 import { applyProbationOutcome } from "../../lib/probation";
 import { archiveRecord } from "../../lib/archivable";
@@ -12,12 +13,12 @@ import formidable from "formidable";
 import fs from "fs";
 // Legacy FTP upload (kept for reference / fallback). Files now go to local disk.
 // import { Client } from "basic-ftp";
-import { saveLocal, publicUrl, deleteLocal } from "../../lib/fileStorage";
+import { saveLocal, publicUrl, deleteLocal, uniqueUploadName } from "../../lib/fileStorage";
 import path from "path";
 import { $Enums } from '@prisma/client';
 import { createNotification } from "../notifications/notifications.controller";
 import { ShiftAssignMode } from "@prisma/client";
-import XLSX from "xlsx";
+import { buildXlsx, readSheetRows } from "../../lib/excel";
 import { connect } from "http2";
 import { Employee } from "@prisma/client";
 import bcrypt from "bcryptjs";
@@ -1264,8 +1265,11 @@ export const deleteEmployee = async (req: AuthenticatedRequest, res: Response) =
     res.status(500).json({ error: "Failed to archive employee" });
   }
 };
+// Stored names are random (keeping only a safe extension): the client's name
+// could contain "../" (path traversal) and made files guessable under the
+// public /uploads route. See uniqueUploadName.
 function sanitizeFileName(fileName: string): string {
-  return fileName.replace(/\s+/g, '_'); // replace spaces with underscore
+  return uniqueUploadName(fileName);
 }
 
 async function uploadToFTP(localFilePath: string, remoteFileName: string): Promise<any> {
@@ -2987,11 +2991,8 @@ const IMPORT_REQUIRED_COLUMNS = EMPLOYEE_IMPORT_COLUMNS.filter(
 const IMPORT_MAX_ROWS = 2000;
 
 /** Empty import sheet (headers only) plus an Instructions sheet. Contains no employee data. */
-export const downloadEmployeeTemplate = (_req: Request, res: Response) => {
-  const employees = XLSX.utils.aoa_to_sheet([[...EMPLOYEE_IMPORT_COLUMNS]]);
-  employees["!cols"] = EMPLOYEE_IMPORT_COLUMNS.map(h => ({ wch: Math.max(h.length + 2, 16) }));
-
-  const guide = XLSX.utils.aoa_to_sheet([
+export const downloadEmployeeTemplate = async (_req: Request, res: Response) => {
+  const guideRows: unknown[][] = [
     ["Column", "Required", "Allowed values / format", "Notes"],
     ["employeeCode", "Yes", "Text", "Must be unique — not already in the system and not repeated in the file."],
     ["referenceCode", "No", "Text", ""],
@@ -3014,16 +3015,24 @@ export const downloadEmployeeTemplate = (_req: Request, res: Response) => {
     [],
     ["Only the first sheet is read. Row 1 must hold these exact column names (case-sensitive)."],
     [`At most ${IMPORT_MAX_ROWS} rows per file. Rows that fail are listed after upload; the others are saved.`],
-  ]);
-  guide["!cols"] = [{ wch: 22 }, { wch: 10 }, { wch: 60 }, { wch: 70 }];
+  ];
 
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, employees, "Employees");
-  XLSX.utils.book_append_sheet(wb, guide, "Instructions");
-
-  res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
-  res.setHeader("Content-Disposition", "attachment; filename=employee-import-template.xlsx");
-  res.end(XLSX.write(wb, { type: "buffer", bookType: "xlsx" }));
+  try {
+    const buf = await buildXlsx([
+      {
+        name: "Employees",
+        rows: [[...EMPLOYEE_IMPORT_COLUMNS]],
+        widths: EMPLOYEE_IMPORT_COLUMNS.map(h => Math.max(h.length + 2, 16)),
+      },
+      { name: "Instructions", rows: guideRows, widths: [22, 10, 60, 70] },
+    ]);
+    res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+    res.setHeader("Content-Disposition", "attachment; filename=employee-import-template.xlsx");
+    res.end(buf);
+  } catch (e) {
+    console.error("Template build failed:", e);
+    res.status(500).json({ error: "Could not build the template" });
+  }
 };
 
 async function loadImportLookups(codes: string[]): Promise<ImportLookups> {
@@ -3078,16 +3087,14 @@ export const bulkUploadEmployees = (req: Request, res: Response) => {
       const fileObj = Array.isArray(files.file) ? files.file[0] : files.file;
       if (!fileObj) return res.status(400).json({ error: "No file uploaded" });
 
-      let sheet: XLSX.WorkSheet;
+      let header: string[];
+      let rows: Record<string, unknown>[];
       try {
-        const workbook = XLSX.readFile(fileObj.filepath);
-        sheet = workbook.Sheets[workbook.SheetNames[0]];
+        ({ header, rows } = await readSheetRows(fileObj.filepath, { defval: "" }));
       } catch {
-        return res.status(400).json({ error: "The file is not a valid Excel workbook" });
+        return res.status(400).json({ error: "The file is not a valid Excel (.xlsx) workbook" });
       }
 
-      const header = ((XLSX.utils.sheet_to_json(sheet, { header: 1 })[0] as unknown[]) || [])
-        .map(h => String(h ?? "").trim());
       const missing = IMPORT_REQUIRED_COLUMNS.filter(c => !header.includes(c));
       if (missing.length) {
         return res.status(400).json({
@@ -3095,7 +3102,6 @@ export const bulkUploadEmployees = (req: Request, res: Response) => {
         });
       }
 
-      const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: "", blankrows: false });
       if (!rows.length) return res.status(400).json({ error: "The sheet has no employee rows" });
       if (rows.length > IMPORT_MAX_ROWS) {
         return res.status(400).json({ error: `Too many rows (${rows.length}). Split the file into ${IMPORT_MAX_ROWS} rows or fewer.` });
@@ -3280,9 +3286,12 @@ export const bulkUpdateReportingManager = async (req: Request, res: Response) =>
     const file = Array.isArray(files.file) ? files.file[0] : files.file;
     if (!file) return res.status(400).json({ error: "No file uploaded" });
 
-    const workbook = XLSX.readFile(file.filepath);
-    const sheet = workbook.Sheets[workbook.SheetNames[0]];
-    const rows = XLSX.utils.sheet_to_json(sheet) as any[];
+    let rows: any[];
+    try {
+      ({ rows } = await readSheetRows(file.filepath));
+    } catch {
+      return res.status(400).json({ error: "The file is not a valid Excel (.xlsx) workbook" });
+    }
 
     const errors: any[] = [];
     let updated = 0;
@@ -3380,6 +3389,12 @@ export const deleteEmployeeDocument = async (req: Request, res: Response) => {
 
     if (!doc) {
       return res.status(404).json({ error: 'Document not found' });
+    }
+
+    // Your own document, or HR. Any logged-in user could delete anyone's.
+    const callerEmpId = Number((req as any).user?.empId ?? 0);
+    if (callerEmpId !== doc.employeeId && !(await hasPermission(req as any, 'admin.employee.view'))) {
+      return res.status(403).json({ error: 'You can only delete your own documents' });
     }
 
     // 🔥 DELETE FILE FROM FTP
@@ -3800,9 +3815,7 @@ export const bulkUpdateEmployeeExtras = async (req: Request, res: Response) => {
         return res.status(400).json({ error: "No file uploaded" });
       }
 
-      const workbook = XLSX.readFile(fileObj.filepath);
-      const sheet = workbook.Sheets[workbook.SheetNames[0]];
-      const rows = XLSX.utils.sheet_to_json(sheet);
+      const { rows } = await readSheetRows(fileObj.filepath);
 
       const logs: string[] = [];
       const errorRows: any[] = [];
@@ -3982,9 +3995,7 @@ export const bulkUploadLeaveBalance = async (req: Request, res: Response) => {
         return res.status(400).json({ error: "No file uploaded" });
       }
 
-      const workbook = XLSX.readFile(fileObj.filepath);
-      const sheet = workbook.Sheets[workbook.SheetNames[0]];
-      const rows = XLSX.utils.sheet_to_json(sheet);
+      const { rows } = await readSheetRows(fileObj.filepath);
 
       const logs: string[] = [];
       const errorRows: any[] = [];

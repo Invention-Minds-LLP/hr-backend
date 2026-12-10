@@ -53,11 +53,9 @@ export const sendOtpSms = async ({
     )}/TXT?apikey=${apiKey}&dltentityid=${dltEntityId}&dlttempid=${dltTemplateId}`;
 
     const response = await axios.get(url);
-    console.log("OTP SMS sent successfully", {
-      phoneNumber,
-      service,
-      responseData: response.data,
-    });
+    // No provider response or URL in the log: both can contain the message,
+    // i.e. the code itself.
+    console.log("OTP SMS sent", { service, status: response.status });
 
     return response;
   } catch (error: any) {
@@ -66,7 +64,6 @@ export const sendOtpSms = async ({
       service,
       message: error?.message,
       status: error?.response?.status,
-      data: error?.response?.data,
     });
 
     throw error;
@@ -90,7 +87,7 @@ export const sendOtpSmsController = async (
       return;
     }
 
-    const response = await sendOtpSms({
+    await sendOtpSms({
       patientName,
       otp,
       service,
@@ -100,10 +97,9 @@ export const sendOtpSmsController = async (
     res.status(200).json({
       success: true,
       message: 'OTP SMS sent successfully',
-      providerResponse: response.data,
     });
   } catch (error: any) {
-    console.error('SMS Error:', error?.response?.data || error.message);
+    console.error('SMS Error:', error?.message);
 
     res.status(500).json({
       success: false,

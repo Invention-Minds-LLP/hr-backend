@@ -4,6 +4,15 @@ const prisma = new PrismaClient();
 import { sendWhatsAppTemplate } from "../leave/leave.controller";
 import { daysInclusive } from "../leave/leave.controller";
 import { createNotification } from "../notifications/notifications.controller";
+import { hasPermission } from "../../middleware/authMiddleware";
+import { MGMT_DASHBOARD_EMPID_ALLOWLIST } from "../../lib/permissions";
+
+// What the WFH screens show about an employee. The list used `employee: true`,
+// sending every employee's PAN, Aadhaar, UAN and health record to anyone.
+const WFH_EMPLOYEE_SELECT = {
+  id: true, firstName: true, lastName: true, employeeCode: true, email: true,
+  departmentId: true, designation: true, reportingManager: true, inchargeId: true, phone: true,
+} as const;
 
 
 const WFH_APPLY_TEMPLATE_ID = '890419';
@@ -12,7 +21,14 @@ const WFH_STATUS_TEMPLATE_ID = "909807";
 // Create WFH request
 export const createWFHRequest = async (req: Request, res: Response) => {
   try {
-    const { employeeId, startDate, endDate, reason } = req.body;
+    const { startDate, endDate, reason } = req.body;
+    // Apply for yourself; only leave administrators may file for someone else
+    // (employeeId used to be taken from the body for everyone).
+    const callerEmpId = Number((req as any).user?.empId ?? 0);
+    const bodyEmpId = Number(req.body.employeeId ?? 0);
+    const employeeId = bodyEmpId && bodyEmpId !== callerEmpId && (await hasPermission(req as any, "admin.leave.view"))
+      ? bodyEmpId
+      : callerEmpId;
     if (!employeeId || !startDate || !endDate || !reason) {
       return res.status(400).json({ error: "All fields are required" });
     }
@@ -24,7 +40,7 @@ export const createWFHRequest = async (req: Request, res: Response) => {
         endDate: new Date(endDate),
         reason,
       },
-      include: { employee: true },
+      include: { employee: { select: WFH_EMPLOYEE_SELECT } },
     });
 
     const name = [newWFH.employee.firstName, newWFH.employee.lastName]
@@ -86,7 +102,7 @@ export const getWFHRequests = async (_req: Request, res: Response) => {
       where: {
         status: "PENDING" // only approved leave requests
       },
-      include: { employee: true },
+      include: { employee: { select: WFH_EMPLOYEE_SELECT } },
       orderBy: { createdAt: "desc" },
     });
     res.json(requests);
@@ -173,7 +189,10 @@ export const getWFHRequests = async (_req: Request, res: Response) => {
 export const updateWFHStatus = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    const { role, status, userId, declineReason } = req.body;
+    const { role, status, declineReason } = req.body;
+    // The approver is the caller, never a body field.
+    const userId = Number((req as any).user?.empId ?? 0);
+    if (!userId) return res.status(403).json({ error: 'Only employees can act on WFH requests' });
 
     if (!['MANAGER', 'HR'].includes(role)) {
       return res.status(400).json({ error: 'Invalid role' });
@@ -185,6 +204,32 @@ export const updateWFHStatus = async (req: Request, res: Response) => {
 
     const wfh = await prisma.wFHRequest.findUnique({ where: { id: Number(id) } });
     if (!wfh) return res.status(404).json({ error: 'WFH request not found' });
+
+    // Both steps were decided by the `role` string alone, so any employee could
+    // approve any WFH — their own included — in two calls.
+    if (wfh.employeeId === userId) {
+      return res.status(403).json({ error: 'You cannot approve or decline your own WFH request' });
+    }
+    if (role === 'MANAGER') {
+      const subject = await prisma.employee.findUnique({
+        where: { id: wfh.employeeId },
+        select: { reportingManager: true, inchargeId: true },
+      });
+      if (userId !== subject?.reportingManager && userId !== subject?.inchargeId) {
+        return res.status(403).json({ error: "Only the employee's reporting manager or incharge can decide this step" });
+      }
+    }
+    if (role === 'HR') {
+      const approver = await prisma.employee.findUnique({
+        where: { id: userId },
+        select: { roleId: true, departmentId: true, role: { select: { name: true } } },
+      });
+      const roleName = String(approver?.role?.name ?? '').trim().toUpperCase();
+      const isHr = approver?.roleId === 1 || approver?.departmentId === 1
+        || ['HR', 'HR MANAGER', 'HR_MANAGER'].includes(roleName)
+        || approver?.roleId === 4 || MGMT_DASHBOARD_EMPID_ALLOWLIST.includes(userId);
+      if (!isHr) return res.status(403).json({ error: 'Only HR can give the HR approval' });
+    }
 
     const data: any = {};
 
@@ -231,7 +276,7 @@ export const updateWFHStatus = async (req: Request, res: Response) => {
     const updatedWFH = await prisma.wFHRequest.update({
       where: { id: Number(id) },
       data,
-      include: { employee: true },
+      include: { employee: { select: WFH_EMPLOYEE_SELECT } },
     });
 
     // --- WhatsApp notify employee ---

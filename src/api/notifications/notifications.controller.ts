@@ -202,12 +202,14 @@ export const createNotification = async (employeeId: number, message: string, ti
 // GET all notifications (optionally filtered by employeeId)
 export const getNotifications = async (req: Request, res: Response) => {
   try {
-    const { employeeId } = req.query;
-    console.log(employeeId)
+    // Always the caller's own notifications; ?employeeId= is ignored (it let
+    // anyone read anyone's feed).
+    const employeeId = Number((req as any).user?.empId ?? 0);
+    if (!employeeId) return res.json([]);
 
     const notifications = await prisma.notification.findMany({
       where: {
-        employeeId: Number(employeeId),
+        employeeId,
         isRead: false,
       },
       orderBy: { createdAt: 'desc' },
@@ -224,13 +226,16 @@ export const getNotifications = async (req: Request, res: Response) => {
 export const markAsRead = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
+    const me = Number((req as any).user?.empId ?? 0);
 
-    const updated = await prisma.notification.update({
-      where: { id: Number(id) },
+    // Only your own notification.
+    const result = await prisma.notification.updateMany({
+      where: { id: Number(id), employeeId: me },
       data: { isRead: true },
     });
+    if (result.count === 0) return res.status(404).json({ error: "Notification not found" });
 
-    res.json(updated);
+    res.json({ id: Number(id), isRead: true });
   } catch (error) {
     res.status(500).json({ error: "Failed to mark notification as read" });
   }
@@ -240,10 +245,12 @@ export const markAsRead = async (req: Request, res: Response) => {
 export const deleteNotification = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
+    const me = Number((req as any).user?.empId ?? 0);
 
-    await prisma.notification.delete({
-      where: { id: Number(id) },
+    const result = await prisma.notification.deleteMany({
+      where: { id: Number(id), employeeId: me },
     });
+    if (result.count === 0) return res.status(404).json({ error: "Notification not found" });
 
     res.json({ message: "Notification deleted successfully" });
   } catch (error) {
@@ -279,8 +286,10 @@ export const removeDeviceToken = async (req: Request, res: Response) => {
     return res.status(400).json({ error: "Token required" });
   }
 
+  // Only unregister a token that belongs to the caller.
+  const me = Number((req as any).user?.empId ?? 0);
   await prisma.deviceToken.deleteMany({
-    where: { token }
+    where: { token, employeeId: me }
   });
 
   res.json({ success: true });

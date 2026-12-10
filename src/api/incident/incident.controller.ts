@@ -1,5 +1,6 @@
 import { Request, Response } from "express";
 import { prisma } from "../../lib/prisma";
+import { clientIp } from "../../lib/clientIp";
 import { createNotification } from "../notifications/notifications.controller";
 import crypto from "crypto";
 
@@ -345,11 +346,16 @@ export const listIncidents = async (req: any, res: Response) => {
     if (mgmt) allowedLevels.push('MGMT_ONLY','HR_PRIVATE');
 
     if (hr || mgmt) {
-      // Privileged: full visibility within confidentiality
-      where.OR = (where.OR ?? []).concat([
-        { confidentiality: { in: allowedLevels } },
-        { OR: [{ reportedBy: me }, { assignedTo: me }, { employeeId: me }] },
-      ]);
+      // Privileged: full visibility within confidentiality. ANDed, not merged
+      // into where.OR — the old merge OR-ed the ?q= search with the
+      // confidentiality gate, so a search returned MGMT_ONLY rows to HR.
+      where.AND = [
+        ...(where.AND ?? []),
+        { OR: [
+          { confidentiality: { in: allowedLevels } },
+          { reportedBy: me }, { assignedTo: me }, { employeeId: me },
+        ] },
+      ];
     } else {
       // Non-privileged: scope by team. Everyone has at least themselves.
       const team = me ? await getManagerTeam(me) : [];
@@ -826,7 +832,8 @@ export const listIncidentsByReporter = async (req: any, res: Response) => {
     const list = await (prisma as any).incident.findMany({
       where: { reportedBy: reporterId },
       include: {
-        employee: true, reporter: true,
+        employee: { select: { id: true, firstName: true, lastName: true, employeeCode: true } },
+        reporter: { select: { id: true, firstName: true, lastName: true } },
         category: { select: { id: true, name: true } },
       },
       orderBy: { reportedAt: "desc" },
@@ -844,7 +851,8 @@ export const listIncidentsByEmployee = async (req: any, res: Response) => {
     const list = await (prisma as any).incident.findMany({
       where: { employeeId },
       include: {
-        employee: true, reporter: true,
+        employee: { select: { id: true, firstName: true, lastName: true, employeeCode: true } },
+        reporter: { select: { id: true, firstName: true, lastName: true } },
         category: { select: { id: true, name: true } },
       },
       orderBy: { reportedAt: "desc" },
@@ -1683,8 +1691,7 @@ export const submitPublicIncident = async (req: Request, res: Response) => {
 
     // Reporter context for audit (NOT linked to a person — we just keep the
     // IP + UA so abuse / pattern detection is possible later).
-    const fwd = req.headers['x-forwarded-for'];
-    const ip  = (typeof fwd === 'string' && fwd ? fwd.split(',')[0].trim() : req.socket?.remoteAddress) || 'unknown';
+    const ip  = clientIp(req);
     const ua  = req.headers['user-agent'] || 'unknown';
 
     const sev = (category.defaultSeverity as string) || 'MEDIUM';

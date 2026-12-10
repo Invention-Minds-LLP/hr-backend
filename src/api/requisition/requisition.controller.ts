@@ -5,7 +5,8 @@ import { Request, Response } from "express";
 import { prisma } from "../../lib/prisma";
 import type { AuthenticatedRequest } from "../../middleware/authMiddleware";
 import { createNotification } from "../notifications/notifications.controller";
-import { headedDepartmentIds, headsOfDepartment } from "../../lib/departmentHeads";
+import { headedDepartmentIds, headsOfDepartment, isDepartmentHead } from "../../lib/departmentHeads";
+import { MGMT_DASHBOARD_EMPID_ALLOWLIST } from "../../lib/permissions";
 
 // HR department id. The HR Use Only closure block is theirs alone — same gate
 // the frontend uses to decide whether to render that panel.
@@ -277,11 +278,41 @@ export const updateRequisitionStatus = async (req: AuthenticatedRequest, res: Re
       // approverEmpId is the employee ID of whoever clicked the approve button.
       // Frontend should send `auth.user.id` here. Optional for backward compat
       // (legacy clients that don't send it just skip the FK stamp).
-      approverEmpId,
     } = req.body;
 
-    const approverIdNum = Number(approverEmpId);
+    // The approver is whoever holds the token. The body's approverEmpId was
+    // trusted before, so anyone could stamp any step as anyone.
+    const approverIdNum = Number(req.user?.empId ?? 0);
     const approverEmpIdSafe = Number.isFinite(approverIdNum) && approverIdNum > 0 ? approverIdNum : null;
+    if (!approverEmpIdSafe) {
+      return res.status(403).json({ message: "Only employees can act on requisitions" });
+    }
+
+    const current = await prisma.manpowerRequisition.findUnique({
+      where: { id: Number(id) },
+      select: { departmentId: true, raisedByEmployeeId: true },
+    });
+    if (!current) return res.status(404).json({ message: "Requisition not found" });
+
+    const caller = await prisma.employee.findUnique({
+      where: { id: approverEmpIdSafe },
+      select: { roleId: true, departmentId: true },
+    });
+    const callerIsHr = caller?.roleId === 1 || caller?.departmentId === HR_DEPT_ID;
+    const callerIsMgmt = caller?.roleId === 4 || MGMT_DASHBOARD_EMPID_ALLOWLIST.includes(approverEmpIdSafe);
+    let stepAllowed = true;
+    if (step === "RAISED") {
+      stepAllowed = !current.raisedByEmployeeId || current.raisedByEmployeeId === approverEmpIdSafe;
+    } else if (step === "HOD") {
+      stepAllowed = callerIsMgmt || (await isDepartmentHead(approverEmpIdSafe, current.departmentId));
+    } else if (step === "HR") {
+      stepAllowed = callerIsHr;
+    } else if (step === "COO") {
+      stepAllowed = callerIsMgmt;
+    }
+    if (!stepAllowed) {
+      return res.status(403).json({ message: "You are not the approver for this step" });
+    }
 
     const now = new Date();
     let updateData: any = {};
@@ -533,10 +564,17 @@ export const updateRequisitionStatus = async (req: AuthenticatedRequest, res: Re
 
 export const listRequisitions = async (req: Request, res: Response) => {
   try {
-       const roleId = Number(req.query.roleId);
-    const empId = Number(req.query.empId);
+    // Scope by the caller's own identity and role, not ?roleId=&empId= (which
+    // let anyone list every requisition by sending roleId=1).
+    const empId = Number((req as any).user?.empId ?? 0);
+    if (!empId) return res.status(403).json({ message: "Forbidden" });
+    const meRow = await prisma.employee.findUnique({ where: { id: empId }, select: { roleId: true, departmentId: true } });
+    const roleId = MGMT_DASHBOARD_EMPID_ALLOWLIST.includes(empId)
+      ? 4
+      : meRow?.departmentId === HR_DEPT_ID ? 1 : Number(meRow?.roleId ?? 0);
 
-    let whereCondition: any = {};
+    // Anyone else sees only what they raised (same as role 5 below).
+    let whereCondition: any = { raisedByEmployeeId: empId };
 
     // Role 5 → Incharge → only their own requisitions
     // Filter on the strong FK column. Old rows that haven't been backfilled

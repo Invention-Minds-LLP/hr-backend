@@ -13,117 +13,77 @@ import {
 import {
   listEmployeePauses, getActivePause, createPause, updatePause, deletePause,
 } from './appraisal-pause.controller';
-import { authenticateToken } from '../../middleware/authMiddleware';
+import { Request, Response, NextFunction } from 'express';
+import { authenticateToken, requirePermission, requireSelfOrPermission, hasPermission } from '../../middleware/authMiddleware';
+import { prisma as db } from '../../lib/prisma';
 
 const router = Router();
 
+// HR-only steps (verify, final review, question masters, pauses, admin jobs).
+// admin.appraisal.view also covers managers/incharges, so it can't mark HR.
+const appraisalHr = requirePermission('dashboard.hr.view');
+const appraisalScreen = requirePermission('admin.appraisal.view');
+
+// Per-appraisal routes: the appraised employee, or anyone on the appraisal
+// screen (managers / incharges / HR / Management). Blocks peers reading or
+// writing each other's ratings by id.
+const appraisalParty = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    if (await hasPermission(req, 'admin.appraisal.view')) return next();
+    const me = Number((req as any).user?.empId ?? 0);
+    const a = await db.appraisalForm.findUnique({ where: { id: Number(req.params.id) }, select: { employeeId: true } });
+    if (!a) return res.status(404).json({ error: 'Appraisal not found' });
+    if (me && a.employeeId === me) return next();
+    return res.status(403).json({ error: 'Forbidden' });
+  } catch {
+    return res.status(500).json({ error: 'Permission check failed' });
+  }
+};
+
 // Existing routes
-router.post('/bulk-create', authenticateToken, bulkCreateAppraisals);
-router.get("/", authenticateToken, getAllAppraisalsWithManagerReview);
-router.post('/manager-review', authenticateToken, saveManagerReview);
+router.post('/bulk-create', authenticateToken, appraisalHr, bulkCreateAppraisals);
+router.get("/", authenticateToken, appraisalScreen, getAllAppraisalsWithManagerReview);
+router.post('/manager-review', authenticateToken, appraisalScreen, saveManagerReview);
 
 // V2: Self-appraisal questions (master)
 router.get('/self-questions', authenticateToken, getSelfAppraisalQuestions);
-router.post('/self-questions', authenticateToken, createSelfAppraisalQuestion);
-router.patch('/self-questions/:id/toggle', authenticateToken, toggleSelfAppraisalQuestion);
+router.post('/self-questions', authenticateToken, appraisalHr, createSelfAppraisalQuestion);
+router.patch('/self-questions/:id/toggle', authenticateToken, appraisalHr, toggleSelfAppraisalQuestion);
 
 // V2: Enhanced flow
-router.get('/detail/:id', authenticateToken, getAppraisalDetail);
-router.patch('/:id/hr-verify', authenticateToken, hrVerifyAppraisal);
-router.post('/:id/self-appraisal', authenticateToken, submitSelfAppraisal);
-router.post('/:id/manager-appraisal', authenticateToken, submitManagerAppraisalV2);
-router.post('/:id/management-appraisal', authenticateToken, submitManagementAppraisal);
-router.post('/:id/hr-review', authenticateToken, hrReviewAppraisal);
-router.post('/:id/reassign-manager', authenticateToken, reassignAppraisalManager);
-router.post('/:id/incharge-appraisal', authenticateToken, submitInchargeAppraisal);
+router.get('/detail/:id', authenticateToken, appraisalParty, getAppraisalDetail);
+router.patch('/:id/hr-verify', authenticateToken, appraisalHr, hrVerifyAppraisal);
+router.post('/:id/self-appraisal', authenticateToken, appraisalParty, submitSelfAppraisal);
+router.post('/:id/manager-appraisal', authenticateToken, appraisalScreen, submitManagerAppraisalV2);
+router.post('/:id/management-appraisal', authenticateToken, requirePermission('dashboard.management.view'), submitManagementAppraisal);
+router.post('/:id/hr-review', authenticateToken, appraisalHr, hrReviewAppraisal);
+router.post('/:id/reassign-manager', authenticateToken, appraisalHr, reassignAppraisalManager);
+router.post('/:id/incharge-appraisal', authenticateToken, appraisalScreen, submitInchargeAppraisal);
 
 // V2: Review-question master pool (used by Incharge / Manager / Management forms)
 router.get('/review-questions', authenticateToken, listReviewQuestions);
-router.post('/review-questions', authenticateToken, createReviewQuestion);
-router.patch('/review-questions/:id', authenticateToken, updateReviewQuestion);
-router.patch('/review-questions/:id/toggle', authenticateToken, toggleReviewQuestion);
-router.delete('/review-questions/:id', authenticateToken, deleteReviewQuestion);
+router.post('/review-questions', authenticateToken, appraisalHr, createReviewQuestion);
+router.patch('/review-questions/:id', authenticateToken, appraisalHr, updateReviewQuestion);
+router.patch('/review-questions/:id/toggle', authenticateToken, appraisalHr, toggleReviewQuestion);
+router.delete('/review-questions/:id', authenticateToken, appraisalHr, deleteReviewQuestion);
 
 // V2: Edit requests
-router.post('/:id/edit-request', authenticateToken, requestEdit);
-router.patch('/edit-request/:requestId', authenticateToken, respondEditRequest);
-router.get('/:id/edit-history', authenticateToken, getEditHistory);
-router.get('/:id/insights', authenticateToken, getEmployeeInsights);
+router.post('/:id/edit-request', authenticateToken, appraisalParty, requestEdit);
+router.patch('/edit-request/:requestId', authenticateToken, appraisalHr, respondEditRequest);
+router.get('/:id/edit-history', authenticateToken, appraisalParty, getEditHistory);
+router.get('/:id/insights', authenticateToken, appraisalScreen, getEmployeeInsights);
 
 // Appraisal pause / resume (maternity, long medical leave, sabbatical).
 // Pausing applies to BOTH managerial appraisal and dept-performance clocks.
-router.get('/employees/:empId/pauses', authenticateToken, listEmployeePauses);
-router.get('/employees/:empId/pauses/active', authenticateToken, getActivePause);
-router.post('/employees/:empId/pauses', authenticateToken, createPause);
-router.patch('/pauses/:pauseId', authenticateToken, updatePause);
-router.delete('/pauses/:pauseId', authenticateToken, deletePause);
+const ownPauses = requireSelfOrPermission('empId', 'admin.appraisal.view');
+router.get('/employees/:empId/pauses', authenticateToken, ownPauses, listEmployeePauses);
+router.get('/employees/:empId/pauses/active', authenticateToken, ownPauses, getActivePause);
+router.post('/employees/:empId/pauses', authenticateToken, appraisalHr, createPause);
+router.patch('/pauses/:pauseId', authenticateToken, appraisalHr, updatePause);
+router.delete('/pauses/:pauseId', authenticateToken, appraisalHr, deletePause);
 
-router.get('/:id/ratings-pdf', authenticateToken, downloadAppraisalRatingsPdf);
+router.get('/:id/ratings-pdf', authenticateToken, appraisalParty, downloadAppraisalRatingsPdf);
 
-// Test/Admin endpoints
-router.post('/admin/test-auto-draft', async (req, res) => {
-  try {
-    const { prisma } = await import('../../lib/prisma');
-    const { createNotification } = await import('../notifications/notifications.controller');
-
-    const today = new Date();
-    const employees = await prisma.employee.findMany({
-      where: { employmentStatus: 'ACTIVE' },
-      select: { id: true, dateOfJoining: true, reportingManager: true, firstName: true, lastName: true },
-    });
-
-    let created = 0;
-    const results: any[] = [];
-
-    for (const emp of employees) {
-      const doj = new Date(emp.dateOfJoining);
-      const monthsSinceJoining = (today.getFullYear() - doj.getFullYear()) * 12 + (today.getMonth() - doj.getMonth());
-      const yearNum = Math.floor(monthsSinceJoining / 12) + 1;
-      const cycle = `Year ${yearNum} - Annual Review`;
-
-      const existing = await prisma.appraisalForm.findFirst({
-        where: { employeeId: emp.id, cycle },
-      });
-
-      const eligible = monthsSinceJoining >= 11;
-
-      results.push({
-        empId: emp.id,
-        name: `${emp.firstName} ${emp.lastName}`,
-        doj: doj.toISOString().split('T')[0],
-        monthsSinceJoining,
-        yearNum,
-        cycle,
-        eligible,
-        alreadyExists: !!existing,
-      });
-
-      if (eligible && !existing) {
-        const startDate = new Date(doj);
-        startDate.setFullYear(startDate.getFullYear() + yearNum - 1);
-        const endDate = new Date(startDate);
-        endDate.setFullYear(endDate.getFullYear() + 1);
-
-        await prisma.appraisalForm.create({
-          data: {
-            employeeId: emp.id,
-            managerId: emp.reportingManager || null,
-            cycle,
-            status: 'AUTO_DRAFT',
-            appraisalStartDate: startDate,
-            appraisalEndDate: endDate,
-            dueDate: new Date(endDate.getTime() + 30 * 24 * 60 * 60 * 1000),
-          },
-        });
-        created++;
-      }
-    }
-
-    return res.json({ created, totalEmployees: employees.length, results });
-  } catch (e: any) {
-    return res.status(500).json({ error: e.message });
-  }
-});
 
 /**
  * POST /admin/seed-review-questions
@@ -131,7 +91,7 @@ router.post('/admin/test-auto-draft', async (req, res) => {
  * inserts the 13 default criteria only if the table is empty, so HR can edit
  * them afterwards without being overwritten.
  */
-router.post('/admin/seed-review-questions', authenticateToken, async (_req, res) => {
+router.post('/admin/seed-review-questions', authenticateToken, appraisalHr, async (_req, res) => {
   try {
     const { prisma } = await import('../../lib/prisma');
     const existing = await prisma.appraisalReviewQuestion.count();
@@ -280,7 +240,7 @@ router.post('/admin/seed-review-questions', authenticateToken, async (_req, res)
  * re-run any time. Returns counts + any unmatched column → question titles
  * so HR can spot misalignments.
  */
-router.post('/admin/backfill-review-answers', authenticateToken, async (_req, res) => {
+router.post('/admin/backfill-review-answers', authenticateToken, appraisalHr, async (_req, res) => {
   try {
     const { prisma } = await import('../../lib/prisma');
 
@@ -442,23 +402,5 @@ router.post('/admin/backfill-review-answers', authenticateToken, async (_req, re
   }
 });
 
-router.delete('/admin/clear-all', async (req, res) => {
-  try {
-    const { prisma } = await import('../../lib/prisma');
-
-    // Delete in order to respect foreign keys
-    await prisma.appraisalEditHistory.deleteMany();
-    await prisma.appraisalEditRequest.deleteMany();
-    await prisma.selfAppraisalAnswer.deleteMany();
-    await prisma.selfAppraisal.deleteMany();
-    await prisma.managerAppraisal.deleteMany();
-    await prisma.hRAppraisal.deleteMany();
-    await prisma.appraisalForm.deleteMany();
-
-    return res.json({ message: 'All appraisal data cleared' });
-  } catch (e: any) {
-    return res.status(500).json({ error: e.message });
-  }
-});
 
 export default router;

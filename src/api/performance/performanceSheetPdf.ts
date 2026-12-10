@@ -26,6 +26,8 @@ import {
   templateMaxMarks,
   bandFor,
   canSeeReviewerScore,
+  canSeeOfficialTotal,
+  LEGACY_REVIEWER_ROLE,
   REVIEWER_ROLE_LABELS,
   MAX_SCORE_PER_QUESTION,
   ReviewerRole,
@@ -362,10 +364,12 @@ drawLetterhead();
               r.score != null &&
               canSeeReviewerScore(viewerRole, viewerIsHR, r.reviewerRole),
           );
-          // Most senior available reviewer, mirroring how the paper form carries
-          // one number per period: Management, then HOD, then In-charge.
-          const pick = forCell.find((r) => r.reviewerRole === "MANAGEMENT")
-            ?? forCell.find((r) => r.reviewerRole === "HOD")
+          // The paper form carries one number per period, and the summary row
+          // below totals the HOD's column (OFFICIAL_ROLE_ORDER) — so the grid
+          // shows the HOD's marks first, or it would not add up to that total.
+          const pick = forCell.find((r) => r.reviewerRole === "HOD")
+            ?? forCell.find((r) => r.reviewerRole === LEGACY_REVIEWER_ROLE)
+            ?? forCell.find((r) => r.reviewerRole === "MANAGEMENT")
             ?? forCell.find((r) => r.reviewerRole === "INCHARGE")
             ?? forCell.find((r) => r.reviewerRole !== "SELF")
             ?? forCell[0];
@@ -437,8 +441,13 @@ drawLetterhead();
     }
 
     const row = summaries.find((s) => s.cycle === col.cycle && (s.period as string) === col.period);
-    const marks = row?.marksScored ?? null;
-    const perf = row?.overallPerf ?? (marks != null ? bandFor(marks, maxMarks, bands) : null);
+    // The official total is the HOD's marks: the employee's own copy carries it
+    // only once HR has signed the period off, an in-charge's copy never.
+    const showTotal = !!row && canSeeOfficialTotal(viewerRole, viewerIsHR, row.hrReviewedAt);
+    const marks = showTotal ? (row?.marksScored ?? null) : null;
+    const perf = showTotal
+      ? (row?.overallPerf ?? (marks != null ? bandFor(marks, maxMarks, bands) : null))
+      : null;
 
     drawRow(doc, [
       { text: col.label },

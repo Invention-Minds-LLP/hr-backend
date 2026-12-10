@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { authenticateToken } from "../../middleware/authMiddleware";
+import { authenticateToken, requirePermission } from "../../middleware/authMiddleware";
 import {
   getPulse,
   getAttention,
@@ -54,6 +54,10 @@ import {
 } from "./management.controller";
 
 const router = Router();
+
+// Organisation-wide analytics (salary revisions, payroll, loans, PIPs, leave
+// abuse). Management Overview and HR Analytics dashboards only.
+router.use(authenticateToken, requirePermission("dashboard.management.view", "dashboard.hrAnalytics.view"));
 
 router.get("/pulse", authenticateToken, getPulse);
 router.get("/attention", authenticateToken, getAttention);

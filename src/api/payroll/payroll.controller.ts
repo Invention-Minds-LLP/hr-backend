@@ -1,35 +1,19 @@
 import { Request, Response } from 'express';
 import { prisma } from '../../lib/prisma';
 import { createNotification } from '../notifications/notifications.controller';
-import { AuthenticatedRequest } from '../../middleware/authMiddleware';
+import { AuthenticatedRequest, hasPermission } from '../../middleware/authMiddleware';
 import { resolveCompanyId, coerceCompanyId } from '../../lib/company';
 import { currentEmployeeId } from '../../lib/currentUser';
 import { resolveStatutoryRates } from './calc/resolveStatutory';
-import { computeStatutory } from './calc/statutory';
+import { computeStatutory, earnedBasicFor } from './calc/statutory';
 import { resolveMonthlyTds } from './calc/resolveTds';
 import { previewLoanAndIncentive, settleForPayslip } from './calc/loanIncentive';
-import { normalizeAttendanceStatus } from '../../lib/attendanceStatus';
+import { loadPayDays } from './calc/payDays';
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
 
-function daysInMonth(year: number, month: number): number {
-  return new Date(year, month, 0).getDate();
-}
-
 function round2(n: number): number {
   return Math.round(n * 100) / 100;
-}
-
-// Count calendar working days (Mon–Sat) in a month; no holiday deduction here
-// (attendance data already reflects holidays/week-offs)
-function calendarWorkingDays(year: number, month: number): number {
-  const total = daysInMonth(year, month);
-  let count = 0;
-  for (let d = 1; d <= total; d++) {
-    const day = new Date(year, month - 1, d).getDay(); // 0=Sun
-    if (day !== 0) count++;
-  }
-  return count;
 }
 
 async function buildPayslip(
@@ -49,77 +33,51 @@ async function buildPayslip(
   const startDate = new Date(year, month - 1, 1);
   const endDate   = new Date(year, month, 0, 23, 59, 59);
 
-  // ── attendance ──────────────────────────────────────────────────────────────
-  const attendances = await prisma.attendance.findMany({
-    where: { employeeId, date: { gte: startDate, lte: endDate } },
-  });
-
-  // Status is free text and the live data holds both 'Present' and 'PRESENT'
-  // for the same meaning — see lib/attendanceStatus. Comparing raw counted only
-  // the upper-case half, so a month of mobile GPS punches ('Present') scored
-  // zero present days and came out as a full month of LOP.
-  let presentDays = 0;
-  for (const a of attendances) {
-    const s = normalizeAttendanceStatus(a.status);
-    if (s === 'PRESENT')               presentDays += 1;
-    else if (s === 'HALF_DAY')         presentDays += 0.5;
-    else if (s === 'WEEK_OFF')         presentDays += 1;  // paid
-    else if (s === 'HOLIDAY')          presentDays += 1;  // paid
-    else if (s === 'COMP_OFF')         presentDays += 1;  // paid
-    else if (s === 'WFH')              presentDays += 1;  // paid
-  }
-
-  // ── approved leaves ─────────────────────────────────────────────────────────
-  const leaves = await prisma.leaveRequest.findMany({
-    where: {
-      employeeId,
-      status: 'APPROVED',
-      startDate: { lte: endDate },
-      endDate:   { gte: startDate },
-    },
-  });
-  let leaveDays = 0;      // total approved leave days in the month (paid + LOP)
-  let leaveLopDays = 0;   // LOP (unpaid) portion of that leave, within the month
-  for (const l of leaves) {
-    const s = new Date(Math.max(l.startDate.getTime(), startDate.getTime()));
-    const e = new Date(Math.min(l.endDate.getTime(),   endDate.getTime()));
-    const diff = Math.round((e.getTime() - s.getTime()) / 86400000) + 1;
-    leaveDays += diff;
-
-    // LOP portion of this leave that falls inside the payroll month, apportioned
-    // by the share of the leave's calendar span overlapping the month. Legacy
-    // rows (lopUnits = 0) and fully-paid leaves stay fully paid.
-    const lop = (l as any).lopUnits ?? 0;
-    if (lop > 0) {
-      const fullDays = Math.round((l.endDate.getTime() - l.startDate.getTime()) / 86400000) + 1;
-      const lopInMonth = fullDays > 0 ? (lop * diff) / fullDays : 0;
-      leaveLopDays += Math.min(diff, lopInMonth);
-    }
-  }
-  // Only the PAID portion of leave counts as present; the LOP portion is left
-  // out, so it flows into lopDays (workingDays − presentDays) → salary deducted.
-  presentDays += (leaveDays - leaveLopDays);
+  // ── payable days ────────────────────────────────────────────────────────────
+  // Every day is classified against the company's working-days basis — see
+  // calc/payDays for why the old Mon–Sat minus "present" subtraction was wrong.
+  const payDays = await loadPayDays(employeeId, month, year, { companyId: resolvedCompanyId });
+  if (!payDays) return null;
+  const { workingDays, lopDays, presentDays, leaveDays } = payDays;
 
   // ── overtime ─────────────────────────────────────────────────────────────────
   // Approval sanctions the hours; for an employee-raised request the manager
   // must also confirm the work landed. An approved-but-unacknowledged claim
   // pays nothing, and one acknowledged as NOT completed is excluded outright —
   // the hours were sanctioned for a task that never happened.
+  //
+  // 'APPROVE' is the legacy spelling: HR's bulk approve wrote the raw action
+  // string for years, so historic rows carry it. Both are accepted here rather
+  // than relying on the backfill having been run against every environment.
+  // An employee-raised row needs taskCompleted === true, not merely "not
+  // false": approval sanctions the hours, acknowledgement confirms the work,
+  // and an unacknowledged claim (taskCompleted null) is precisely the one an
+  // overtime audit asks about. Automatic and HR rows carry no acknowledgement
+  // step and pay on approval as they always have.
   const otRecords = await prisma.overtimeApproval.findMany({
     where: {
       employeeId,
-      status: 'APPROVED',
+      status: { in: ['APPROVED', 'APPROVE'] },
       date: { gte: startDate, lte: endDate },
-      NOT: { taskCompleted: false },
+      // `NOT: { taskCompleted: false }` looks equivalent to the null-or-true
+      // pair below but is not: it compiles to NOT(col = false), which is NULL —
+      // and therefore false — for every unacknowledged row. Since taskCompleted
+      // is null on all automatic and HR overtime, that predicate matched
+      // nothing at all, and was a second reason no overtime ever reached a
+      // payslip. Spell the null out.
+      OR: [
+        { source: { not: 'EMPLOYEE_REQUEST' }, OR: [{ taskCompleted: null }, { taskCompleted: true }] },
+        { source: 'EMPLOYEE_REQUEST', taskCompleted: true },
+      ],
     } as any,
   });
+  // The model stores minutes; there is no `hours` column. Reading one gave
+  // undefined, so every payslip ever generated paid zero overtime.
   let overtimeHours = 0;
   for (const ot of otRecords) {
-    overtimeHours += (ot as any).hours ?? 0;
+    overtimeHours += (ot.minutes ?? 0) / 60;
   }
-
-  const workingDays = calendarWorkingDays(year, month);
-  const lopDays     = Math.max(0, workingDays - presentDays);
+  overtimeHours = round2(overtimeHours);
 
   // ── earnings ─────────────────────────────────────────────────────────────────
   const gross = sal.basic + sal.hra + sal.medicalAllowance + sal.travelAllowance +
@@ -127,7 +85,8 @@ async function buildPayslip(
   const perDay = workingDays > 0 ? gross / workingDays : 0;
   const earnedGross = round2(gross - lopDays * perDay);
 
-  // Hourly OT rate = (basic / (workingDays * 8)) * 2 (double rate)
+  // Hourly OT rate = (basic / (workingDays * 8)) * 2 (double rate), on the
+  // company's configured working-days basis like the salary proration.
   const hourlyOtRate = workingDays > 0 ? (sal.basic / (workingDays * 8)) * 2 : 0;
   const overtimePay  = round2(overtimeHours * hourlyOtRate);
 
@@ -137,12 +96,13 @@ async function buildPayslip(
   // so an un-migrated client's payroll is byte-identical to what it was before.
   const { rates } = await resolveStatutoryRates(resolvedCompanyId, month, year);
 
-  const earnedBasic = round2(sal.basic - lopDays * (workingDays > 0 ? sal.basic / workingDays : 0));
+  const earnedBasic = earnedBasicFor(sal.basic, workingDays, lopDays);
 
   const statutory = computeStatutory({
     rates,
     flags: {
       pfApplicable:  !!sal.pfApplicable,
+      epsApplicable: sal.epsApplicable !== false,
       esiApplicable: !!sal.esiApplicable,
       ptApplicable:  !!sal.ptApplicable,
     },
@@ -279,7 +239,7 @@ export const upsertSalaryStructure = async (req: Request, res: Response) => {
     const {
       employeeId, basic = 0, hra = 0, medicalAllowance = 0, travelAllowance = 0,
       specialAllowance = 0, otherAllowances = 0,
-      pfApplicable = true, esiApplicable = true, ptApplicable = true,
+      pfApplicable = true, epsApplicable = true, esiApplicable = true, ptApplicable = true,
       tdsMonthly = 0, effectiveFrom,
     } = req.body;
 
@@ -300,12 +260,12 @@ export const upsertSalaryStructure = async (req: Request, res: Response) => {
       create: {
         employeeId: empId,
         basic, hra, medicalAllowance, travelAllowance, specialAllowance, otherAllowances,
-        pfApplicable, esiApplicable, ptApplicable, tdsMonthly,
+        pfApplicable, epsApplicable, esiApplicable, ptApplicable, tdsMonthly,
         effectiveFrom: effectiveFrom ? new Date(effectiveFrom) : new Date(),
       },
       update: {
         basic, hra, medicalAllowance, travelAllowance, specialAllowance, otherAllowances,
-        pfApplicable, esiApplicable, ptApplicable, tdsMonthly,
+        pfApplicable, epsApplicable, esiApplicable, ptApplicable, tdsMonthly,
         effectiveFrom: effectiveFrom ? new Date(effectiveFrom) : undefined,
       },
     });
@@ -637,6 +597,12 @@ export const getPayslip = async (req: Request, res: Response) => {
       },
     });
     if (!payslip) return res.status(404).json({ message: 'Payslip not found' });
+    // Own payslip, or payroll staff — same rule as the payslip PDF. Anyone else
+    // could previously read any salary by walking ids.
+    const callerEmpId = Number((req as any).user?.empId ?? 0);
+    if (callerEmpId !== payslip.employeeId && !(await hasPermission(req as any, 'admin.payroll.view'))) {
+      return res.status(403).json({ message: 'You can only view your own payslip' });
+    }
     res.json(payslip);
   } catch (err: any) {
     res.status(500).json({ message: err.message });

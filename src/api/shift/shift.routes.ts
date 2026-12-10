@@ -46,24 +46,31 @@ import {
   getTimingDeviationReport,
   exportTimingDeviationReport,
 } from "./shift.controller";
-import { authenticateToken } from "../../middleware/authMiddleware";
+import { authenticateToken, requirePermission, requireSelfOrPermission } from "../../middleware/authMiddleware";
 import { requireDownloadGrant } from "../../middleware/requireDownloadGrant";
 
 const router = Router();
 
+// Writes to templates are the Shift Templates master; assigning shifts and the
+// org-wide reports are the Shifts screen (HR, managers, incharges). Requests,
+// own-schedule reads and the approval inbox stay open — their handlers act on
+// the caller.
+const shiftTemplatesAdmin = requirePermission("masters.shiftTemplates.view");
+const shiftsAdmin = requirePermission("admin.shifts.view");
+
 /* Shift Template Routes */
-router.post("/templates", authenticateToken, createShiftTemplate);
+router.post("/templates", authenticateToken, shiftTemplatesAdmin, createShiftTemplate);
 router.get("/templates", authenticateToken, getShiftTemplates);
 router.get("/templates/:id", authenticateToken, getShiftTemplateById);
-router.put("/templates/:id", authenticateToken, updateShiftTemplate);
-router.delete("/templates/:id", authenticateToken, deleteShiftTemplate);
+router.put("/templates/:id", authenticateToken, shiftTemplatesAdmin, updateShiftTemplate);
+router.delete("/templates/:id", authenticateToken, shiftTemplatesAdmin, deleteShiftTemplate);
 
-router.get("/weekoffs", getApprovedWeekOffs);
+router.get("/weekoffs", authenticateToken, getApprovedWeekOffs);
 
-router.get("/employee-shifts", authenticateToken, listEmployeeShifts);
-router.put("/employee-shifts/:assignmentId", authenticateToken, updateEmployeeShift);
+router.get("/employee-shifts", authenticateToken, shiftsAdmin, listEmployeeShifts);
+router.put("/employee-shifts/:assignmentId", authenticateToken, shiftsAdmin, updateEmployeeShift);
 
-router.post('/assign-fixed', authenticateToken, assignFixed);
+router.post('/assign-fixed', authenticateToken, shiftsAdmin, assignFixed);
 router.get("/employees", authenticateToken, getManagerEmployees);
 
 router.get(
@@ -80,20 +87,19 @@ router.get(
 
 
 /* Shift Assignment Routes */
-router.post("/assignments", authenticateToken, assignShift);
-router.get("/assignments", authenticateToken, getShiftAssignments);
-router.get("/assignments/employee/:employeeId", authenticateToken, getShiftAssignmentsByEmployee);
-router.put("/assignments/:id", authenticateToken, updateShiftAssignment);
-router.delete("/assignments/:id", authenticateToken, deleteShiftAssignment);
+router.post("/assignments", authenticateToken, shiftsAdmin, assignShift);
+router.get("/assignments", authenticateToken, shiftsAdmin, getShiftAssignments);
+router.get("/assignments/employee/:employeeId", authenticateToken, requireSelfOrPermission("employeeId", "admin.shifts.view"), getShiftAssignmentsByEmployee);
+router.put("/assignments/:id", authenticateToken, shiftsAdmin, updateShiftAssignment);
+router.delete("/assignments/:id", authenticateToken, shiftsAdmin, deleteShiftAssignment);
 
 router.get('/rotation-patterns', authenticateToken, listRotationPatterns);
-router.post('/rotation-patterns', authenticateToken, createRotationPattern);
-router.post('/rotation-patterns/:patternId/items', authenticateToken, addRotationItem);
-router.post('/rotation-patterns/:patternId/items/bulk', authenticateToken, addRotationItemsBulk);
+router.post('/rotation-patterns', authenticateToken, shiftsAdmin, createRotationPattern);
+router.post('/rotation-patterns/:patternId/items', authenticateToken, shiftsAdmin, addRotationItem);
+router.post('/rotation-patterns/:patternId/items/bulk', authenticateToken, shiftsAdmin, addRotationItemsBulk);
 
 // Assign rotational to employee
-router.post('/assign-rotational', authenticateToken, assignRotational);
-router.post(" /request", requestShiftChange);
+router.post('/assign-rotational', authenticateToken, shiftsAdmin, assignRotational);
 // router.patch("  /approve/:id", updateShiftApproval);
 router.post('/request', authenticateToken, requestShiftChange);
 router.post('/monthly-request', authenticateToken, requestMonthlyShift);
@@ -106,6 +112,7 @@ router.get(
 router.post(
   '/generate-fixed-month',
   authenticateToken,
+  shiftsAdmin,
   generateFixedShiftsForMonthHandler
 );
 router.post('/approve/:id', authenticateToken, approveShiftChange);
@@ -131,16 +138,16 @@ router.post('/month-lock', authenticateToken, closeShiftMonth);
 router.delete('/month-lock', authenticateToken, reopenShiftMonth);
 
 /* HR monthly shift + attendance report */
-router.get('/attendance-report', authenticateToken, getMonthlyShiftAttendanceReport);
-router.get('/attendance-report/export', authenticateToken, requireDownloadGrant, exportMonthlyShiftAttendanceReport);
+router.get('/attendance-report', authenticateToken, shiftsAdmin, getMonthlyShiftAttendanceReport);
+router.get('/attendance-report/export', authenticateToken, shiftsAdmin, requireDownloadGrant, exportMonthlyShiftAttendanceReport);
 
 /* HR shift adherence report (allotted vs actual shift) */
-router.get('/adherence-report', authenticateToken, getShiftAdherenceReport);
-router.get('/adherence-report/export', authenticateToken, requireDownloadGrant, exportShiftAdherenceReport);
+router.get('/adherence-report', authenticateToken, shiftsAdmin, getShiftAdherenceReport);
+router.get('/adherence-report/export', authenticateToken, shiftsAdmin, requireDownloadGrant, exportShiftAdherenceReport);
 
 /* HR shift timing deviation report (repeated late arrival / early leaving) */
-router.get('/timing-deviation-report', authenticateToken, getTimingDeviationReport);
-router.get('/timing-deviation-report/export', authenticateToken, requireDownloadGrant, exportTimingDeviationReport);
+router.get('/timing-deviation-report', authenticateToken, shiftsAdmin, getTimingDeviationReport);
+router.get('/timing-deviation-report/export', authenticateToken, shiftsAdmin, requireDownloadGrant, exportTimingDeviationReport);
 
 
 export default router;

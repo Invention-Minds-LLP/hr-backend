@@ -120,6 +120,62 @@ export function readChallenge(token: unknown): number {
   return payload.id;
 }
 
+// ---- First login (default password) ----------------------------------------
+// Accounts are created with the employee code as password. That password alone
+// never opens a session: it earns a 10-minute token that only lets the holder
+// verify an emailed code and choose a new password (/users/login/first-password).
+
+export function signFirstLoginToken(userId: number): string {
+  return jwt.sign({ id: userId, purpose: 'first_login' }, config.jwtSecret, { algorithm: 'HS256', expiresIn: CHALLENGE_TTL });
+}
+
+export function readFirstLoginToken(token: unknown): number {
+  let payload: { id: number; purpose: string };
+  try {
+    payload = jwt.verify(String(token ?? ''), config.jwtSecret, { algorithms: ['HS256'] }) as any;
+  } catch {
+    throw new SecurityError(401, 'This activation link has expired. Please sign in again.');
+  }
+  if (payload.purpose !== 'first_login') throw new SecurityError(401, 'Invalid login session.');
+  return payload.id;
+}
+
+/** True when the given password is still the employee-code default. */
+export function isDefaultPassword(password: unknown, employeeCode: string): boolean {
+  return typeof password === 'string' && password.trim().toLowerCase() === employeeCode.trim().toLowerCase();
+}
+
+/** New-password rules shared by first login and self-service reset. Returns an error or null. */
+export function newPasswordProblem(password: unknown, employeeCode: string): string | null {
+  if (typeof password !== 'string' || password.length < 8) return 'Password must be at least 8 characters.';
+  if (password.length > 128) return 'Password is too long.';
+  if (isDefaultPassword(password, employeeCode)) return 'Password cannot be your employee code.';
+  if (!/[A-Za-z]/.test(password) || !/\d/.test(password)) return 'Password must contain letters and numbers.';
+  return null;
+}
+
+// ---- Account lockout -------------------------------------------------------
+// Counted from LoginHistory, so no extra columns: 5 failures in a row (since
+// the last success, within 15 minutes) lock the account for 15 minutes from
+// the last failure. Password and authenticator failures both count.
+
+export const LOCKOUT_MAX_FAILURES = 5;
+const LOCKOUT_WINDOW_MS = 15 * 60 * 1000;
+
+/** Returns minutes until unlock, or 0 when the account may try again. */
+export async function lockoutMinutesLeft(userId: number): Promise<number> {
+  const since = new Date(Date.now() - LOCKOUT_WINDOW_MS);
+  const recent = await prisma.loginHistory.findMany({
+    where: { userId, attemptedAt: { gte: since } },
+    orderBy: { attemptedAt: 'desc' },
+    take: LOCKOUT_MAX_FAILURES,
+    select: { success: true, attemptedAt: true },
+  });
+  if (recent.length < LOCKOUT_MAX_FAILURES || recent.some((r) => r.success)) return 0;
+  const unlockAt = recent[0].attemptedAt.getTime() + LOCKOUT_WINDOW_MS;
+  return Math.max(0, Math.ceil((unlockAt - Date.now()) / 60000));
+}
+
 // ---- Google Authenticator --------------------------------------------------
 
 type TotpUser = { id: number; username: string; employeeCode: string; totpSecret: string | null; totpEnabledAt: Date | null };
@@ -169,9 +225,10 @@ export async function verifyMfaCode(user: TotpUser, code: unknown): Promise<void
 
 const sha256 = (s: string): string => crypto.createHash('sha256').update(s).digest('hex');
 
-type OtpPurpose = 'download';
+type OtpPurpose = 'download' | 'first_login';
 const PURPOSE_LABEL: Record<OtpPurpose, string> = {
   download: 'downloading a file',
+  first_login: 'activating your account',
 };
 
 async function sendOtpEmail(to: string, otp: string, purposeLabel: string, ttlMinutes: number): Promise<boolean> {

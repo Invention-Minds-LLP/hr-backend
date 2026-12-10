@@ -27,7 +27,7 @@ model Employee {
   probationStatus         ProbationStatus?
   probationConfirmedOn    DateTime?
   probationConfirmedBy    Int?
-  probationRemarks        String?
+  probationRemarks        String?                   @db.LongText
   employmentStatus        EmploymentStatus
   roleId                  Int
   createdAt               DateTime         @default(now())
@@ -44,8 +44,8 @@ model Employee {
   bloodSugar              String?
   bmi                     Float?
   cholesterol             String?
-  chronicConditions       String?
-  emergencyNotes          String?
+  chronicConditions       String?                   @db.LongText
+  emergencyNotes          String?                   @db.LongText
   exerciseFrequency       String?
   healthIssues            Json?
   height                  Float?
@@ -57,9 +57,9 @@ model Employee {
   weight                  Float?
   pastSurgeries           String?
   usesGlasses             Boolean?
-  visionRemarks           String?
+  visionRemarks           String?                   @db.LongText
   visionType              String?
-  disabilityDescription   String?
+  disabilityDescription   String?                   @db.LongText
   disabilityProofFile     String?
   disabilityProofFileName String?
   disabilityProofUrl      String?
@@ -378,7 +378,7 @@ enum AttendanceMode {
 model Role {
   id          Int          @id @default(autoincrement())
   name        String       @unique
-  description String?
+  description String?                   @db.LongText
   employees   Employee[]
   permissions Permission[] @relation("PermissionToRole")
 }
@@ -471,7 +471,7 @@ model Attendance {
   checkIn            DateTime?
   checkOut           DateTime?
   createdBy          Int?
-  reason             String?
+  reason             String?                   @db.LongText
   createdAt          DateTime  @default(now())
   updatedAt          DateTime  @default(now()) @updatedAt
   approvedAt         DateTime?
@@ -498,7 +498,7 @@ model AttendanceSyncLog {
   runAt   DateTime @default(now())
   window  String
   success Boolean
-  message String?
+  message String?                   @db.LongText
 }
 
 model ForcePresentAction {
@@ -509,7 +509,7 @@ model ForcePresentAction {
   daysRestored   Float         @default(1)
   compOffGranted Boolean       @default(false)
   performedBy    Int
-  reason         String
+  reason         String                    @db.LongText
   createdAt      DateTime      @default(now())
   employee       Employee      @relation(fields: [employeeId], references: [id])
   leaveRequest   LeaveRequest? @relation(fields: [leaveRequestId], references: [id])
@@ -524,7 +524,7 @@ model PunchCorrectionLog {
   correctedIn    DateTime?
   correctedOut   DateTime?
   correctionType String
-  reason         String
+  reason         String                    @db.LongText
   performedBy    Int
   createdAt      DateTime  @default(now())
   employee       Employee  @relation(fields: [employeeId], references: [id])
@@ -539,7 +539,7 @@ model LeaveBalanceAdjustmentLog {
   days          Float
   balanceBefore Float
   balanceAfter  Float
-  reason        String
+  reason        String                    @db.LongText
   performedBy   Int
   createdAt     DateTime  @default(now())
   employee      Employee  @relation(fields: [employeeId], references: [id])
@@ -552,7 +552,7 @@ model AttendanceOverrideLog {
   date           DateTime
   originalStatus String?
   newStatus      String
-  reason         String
+  reason         String                    @db.LongText
   performedBy    Int
   createdAt      DateTime @default(now())
   employee       Employee @relation(fields: [employeeId], references: [id])
@@ -566,7 +566,7 @@ model WeekOffHolidayOverrideLog {
   prevStatus   String?
   newStatus    String
   autoCompOff  Boolean  @default(false)
-  reason       String
+  reason       String                    @db.LongText
   performedBy  Int
   createdAt    DateTime @default(now())
   employee     Employee @relation(fields: [employeeId], references: [id])
@@ -583,9 +583,9 @@ model AppraisalOverrideLog {
   newFinalDecision  String?
   prevStatus        String?
   newStatus         String?
-  prevComments      String?
-  newComments       String?
-  reason            String
+  prevComments      String?                   @db.LongText
+  newComments       String?                   @db.LongText
+  reason            String                    @db.LongText
   performedBy       Int
   createdAt         DateTime @default(now())
   employee          Employee @relation(fields: [employeeId], references: [id])
@@ -594,7 +594,7 @@ model AppraisalOverrideLog {
 model LeaveType {
   id           Int     @id @default(autoincrement())
   name         String  @unique
-  description  String?
+  description  String?                   @db.LongText
   carryForward Boolean @default(false)
 
   /// This type is unpaid by definition. When set, approving a request of this
@@ -623,7 +623,7 @@ model LeaveRequest {
   leaveTypeId         Int
   startDate           DateTime
   endDate             DateTime
-  reason              String
+  reason              String                    @db.LongText
   status              LeaveStatus          @default(PENDING)
   approvedBy          Int?
   isHalfDay           Boolean?             @default(false)
@@ -635,23 +635,23 @@ model LeaveRequest {
   lopUnits            Float                @default(0)
   createdAt           DateTime             @default(now())
   updatedAt           DateTime             @default(now()) @updatedAt
-  declineReason       String?
+  declineReason       String?                   @db.LongText
   declinedBy          Int?
   approvedDate        DateTime?
   declinedDate        DateTime?
   hodDecidedAt        DateTime?
   hodDecision         ApprovalDecision     @default(PENDING)
-  hodNote             String?
+  hodNote             String?                   @db.LongText
   hrDecidedAt         DateTime?
   hrDecision          ApprovalDecision     @default(PENDING)
-  hrNote              String?
+  hrNote              String?                   @db.LongText
   inChargeDecidedAt   DateTime?
   inChargeDecision    ApprovalDecision     @default(PENDING)
-  inChargeNote        String?
+  inChargeNote        String?                   @db.LongText
   prescriptionUrl     String?
   cancelledAt         DateTime?
   cancelledBy         Int?
-  cancellationReason  String?
+  cancellationReason  String?                   @db.LongText
   // True when HR raised this leave on the employee's behalf via the HR
   // Corrections module (auto-approved + balance deducted immediately).
   appliedByHr         Boolean?             @default(false)
@@ -701,13 +701,13 @@ model PermissionRequest {
   employeeId         Int
   startTime          DateTime?
   endTime            DateTime?
-  reason             String
+  reason             String                    @db.LongText
   status             PermissionStatus  @default(PENDING)
   createdAt          DateTime          @default(now())
   updatedAt          DateTime          @default(now()) @updatedAt
   approvedBy         Int?
   approvedDate       DateTime?
-  declineReason      String?
+  declineReason      String?                   @db.LongText
   declinedBy         Int?
   declinedDate       DateTime?
   permissionType     PermissionType?
@@ -715,17 +715,17 @@ model PermissionRequest {
   day                DateTime
   hodDecidedAt       DateTime?
   hodDecision        ApprovalDecision  @default(PENDING)
-  hodNote            String?
+  hodNote            String?                   @db.LongText
   hrDecidedAt        DateTime?
   hrDecision         ApprovalDecision  @default(PENDING)
-  hrNote             String?
+  hrNote             String?                   @db.LongText
   inChargeDecidedAt  DateTime?
   inChargeDecision   ApprovalDecision  @default(PENDING)
   isHROverride       Boolean           @default(false)
-  hrOverrideReason   String?
+  hrOverrideReason   String?                   @db.LongText
   cancelledAt        DateTime?
   cancelledBy        Int?
-  cancellationReason String?
+  cancellationReason String?                   @db.LongText
   employee           Employee          @relation(fields: [employeeId], references: [id])
 
   @@index([employeeId], map: "PermissionRequest_employeeId_fkey")
@@ -737,7 +737,7 @@ model BagCheck {
   checkedBy  Int
   date       DateTime
   result     BagCheckResult
-  remarks    String?
+  remarks    String?                   @db.LongText
   imageUrl   String?
   createdAt  DateTime       @default(now())
   updatedAt  DateTime       @default(now()) @updatedAt
@@ -761,7 +761,7 @@ model QuestionBank {
 model Question {
   id               Int              @id @default(autoincrement())
   questionBankId   Int
-  text             String
+  text             String                    @db.LongText
   type             String
   weight           Int
   correctAnswerIds String?
@@ -783,7 +783,7 @@ model Question {
 model QuestionOption {
   id         Int      @id @default(autoincrement())
   questionId Int
-  text       String
+  text       String                    @db.LongText
   isCorrect  Boolean  @default(false)
   createdAt  DateTime @default(now())
   updatedAt  DateTime @default(now()) @updatedAt
@@ -803,7 +803,7 @@ model EvaluationTest {
   updatedAt             DateTime                @default(now()) @updatedAt
   activeFrom            DateTime?
   activeTo              DateTime?
-  instructions          String?
+  instructions          String?                   @db.LongText
   isPublished           Boolean?                @default(false)
   level                 String?
   purpose               TestPurpose?
@@ -860,7 +860,7 @@ model AppraisalForm {
   status        String   @default("AUTO_DRAFT")
   overallScore  Float?
   finalDecision String?
-  finalComments String?
+  finalComments String?                   @db.LongText
   createdAt     DateTime @default(now())
   updatedAt     DateTime @default(now()) @updatedAt
   managerId     Int?
@@ -983,7 +983,7 @@ model AppraisalReviewAnswer {
 
 model SelfAppraisalQuestion {
   id           Int      @id @default(autoincrement())
-  text         String
+  text         String                    @db.LongText
   category     String? // CLINICAL | NONCLINICAL | PARAMEDICAL
   section      String? // Section heading within category
   displayOrder Int      @default(0)
@@ -1041,7 +1041,7 @@ model AppraisalEditRequest {
   status          String    @default("PENDING") // PENDING, APPROVED, REJECTED
   approvedBy      Int?
   approvedAt      DateTime?
-  rejectionReason String?
+  rejectionReason String?                   @db.LongText
 
   appraisalForm AppraisalForm @relation(fields: [appraisalFormId], references: [id])
 
@@ -1056,7 +1056,7 @@ model AppraisalEditHistory {
   editType        String // SELF_APPRAISAL, MANAGER_APPRAISAL
   previousValues  Json
   newValues       Json
-  editReason      String?
+  editReason      String?                   @db.LongText
   approvedBy      Int?
 
   appraisalForm AppraisalForm @relation(fields: [appraisalFormId], references: [id])
@@ -1130,8 +1130,8 @@ model ManagementAppraisal {
 model HRAppraisal {
   id              Int           @id @default(autoincrement())
   appraisalFormId Int           @unique
-  comments        String?
-  recommendations String?
+  comments        String?                   @db.LongText
+  recommendations String?                   @db.LongText
   communication   Float?
   teamwork        Float?
   problemSolving  Float?
@@ -1147,7 +1147,7 @@ model Notification {
   id         Int                 @id @default(autoincrement())
   employeeId Int?
   title      String?
-  message    String
+  message    String                    @db.LongText
   channel    NotificationChannel
   isRead     Boolean             @default(false)
   createdAt  DateTime            @default(now())
@@ -1239,21 +1239,21 @@ model WFHRequest {
   employeeId    Int
   startDate     DateTime
   endDate       DateTime
-  reason        String
+  reason        String                    @db.LongText
   status        WFHStatus        @default(PENDING)
   approvedBy    Int?
   declinedBy    Int?
-  declineReason String?
+  declineReason String?                   @db.LongText
   approvedDate  DateTime?
   declinedDate  DateTime?
   createdAt     DateTime         @default(now())
   updatedAt     DateTime         @default(now()) @updatedAt
   hodDecidedAt  DateTime?
   hodDecision   ApprovalDecision @default(PENDING)
-  hodNote       String?
+  hodNote       String?                   @db.LongText
   hrDecidedAt   DateTime?
   hrDecision    ApprovalDecision @default(PENDING)
-  hrNote        String?
+  hrNote        String?                   @db.LongText
   employee      Employee         @relation(fields: [employeeId], references: [id])
 
   @@index([employeeId], map: "WFHRequest_employeeId_fkey")
@@ -1317,22 +1317,22 @@ model ResignationRequest {
   id                      Int                       @id @default(autoincrement())
   employeeId              Int
   managerId               Int?
-  reason                  String
-  additionalNotes         String?
+  reason                  String                    @db.LongText
+  additionalNotes         String?                   @db.LongText
   noticePeriodDays        Int                       @default(30)
   proposedLastWorkingDay  DateTime
   actualLastWorkingDay    DateTime?
   status                  ResignationStatus         @default(SUBMITTED)
   managerDecision         ApprovalDecision          @default(PENDING)
   managerDecidedAt        DateTime?
-  managerNote             String?
+  managerNote             String?                   @db.LongText
   hrDecision              ApprovalDecision          @default(PENDING)
   hrDecidedAt             DateTime?
-  hrNote                  String?
+  hrNote                  String?                   @db.LongText
   createdAt               DateTime                  @default(now())
   updatedAt               DateTime                  @default(now()) @updatedAt
   withdrawnAt             DateTime?
-  withdrawnReason         String?
+  withdrawnReason         String?                   @db.LongText
   withdrawDecidedAt       DateTime?
   withdrawDecision        ApprovalDecision?
   withdrawRequestedAt     DateTime?
@@ -1353,7 +1353,7 @@ model ResignationHandoverTask {
   id            Int                @id @default(autoincrement())
   resignationId Int
   title         String
-  description   String?
+  description   String?                   @db.LongText
   assigneeId    Int?
   dueDate       DateTime?
   status        TaskStatus         @default(OPEN)
@@ -1373,7 +1373,7 @@ model ResignationClearance {
   type          String
   decision      ApprovalDecision   @default(PENDING)
   verifierId    Int?
-  note          String?
+  note          String?                   @db.LongText
   decidedAt     DateTime?
   departmentId  Int?
   department    Department?        @relation(fields: [departmentId], references: [id])
@@ -1408,8 +1408,8 @@ model ExitInterview {
   resignationId          Int                @unique
   scheduledAt            DateTime?
   interviewerId          Int?
-  notes                  String?
-  outcome                String?
+  notes                  String?                   @db.LongText
+  outcome                String?                   @db.LongText
   completedAt            DateTime?
   createdAt              DateTime           @default(now())
   updatedAt              DateTime           @default(now()) @updatedAt
@@ -1418,7 +1418,7 @@ model ExitInterview {
   companyOpinion         String?
   demotivating           String?
   discrimination         Boolean?
-  dissatisfaction        String?
+  dissatisfaction        String?                   @db.LongText
   employeeId             Int?
   expectationsMet        String?
   influencedFactors      String?
@@ -1433,14 +1433,14 @@ model ExitInterview {
   nextOrgLocation        String?
   nextOrgName            String?
   nextOrgPosition        String?
-  reasonForLeaving       String?
+  reasonForLeaving       String?                   @db.LongText
   recommendCompany       Boolean?
-  recommendReason        String?
+  recommendReason        String?                   @db.LongText
   recruitmentMode        String?
-  skillUtilization       String?
+  skillUtilization       String?                   @db.LongText
   stayEncouragement      String?
-  supportReceived        String?
-  triggerReason          String?
+  supportReceived        String?                   @db.LongText
+  triggerReason          String?                   @db.LongText
   vacancySource          String?
   employee               Employee?          @relation(fields: [employeeId], references: [id])
   resignation            ResignationRequest @relation(fields: [resignationId], references: [id])
@@ -1452,7 +1452,7 @@ model FinalSettlement {
   id            Int                @id @default(autoincrement())
   resignationId Int                @unique
   status        SettlementStatus   @default(DUE)
-  note          String?
+  note          String?                   @db.LongText
   createdAt     DateTime           @default(now())
   updatedAt     DateTime           @default(now()) @updatedAt
   resignation   ResignationRequest @relation(fields: [resignationId], references: [id])
@@ -1508,9 +1508,9 @@ model Candidate {
   updatedAt     DateTime                @default(now()) @updatedAt
   lastLogin     DateTime?
   passwordHash  String?
-  experience    String?
-  qualification String?
-  address       String?
+  experience    String?                   @db.LongText
+  qualification String?                   @db.LongText
+  address       String?                   @db.LongText
   applications  Application[]
   loginHistory  CandidateLoginHistory[]
 
@@ -1540,13 +1540,13 @@ model Application {
   rejectReason        RejectReason?
   expectedCtc         Float?
   noticeDays          Int?
-  salaryNote          String?
+  salaryNote          String?                   @db.LongText
   createdAt           DateTime            @default(now())
   updatedAt           DateTime            @default(now()) @updatedAt
-  experience          String?
-  qualification       String?
+  experience          String?                   @db.LongText
+  qualification       String?                   @db.LongText
   source              String?
-  shortlistNote       String?
+  shortlistNote       String?                   @db.LongText
   // ── Referral (how the application arrived) ─────────────────────
   // `referralType` is structured; legacy `source` String is kept for
   // backward compat and free-text overrides (e.g. specific job-board name).
@@ -1625,7 +1625,7 @@ model Interview {
   // interview is kept for audit but excluded from overlap checks and the
   // overdue-feedback reminder. Distinct from `result` (the interview outcome).
   cancelledAt             DateTime?
-  cancelReason            String?
+  cancelReason            String?                   @db.LongText
   // Multi-session round grouping. When a single round is split across sessions
   // (some panel members meet the candidate on different days), every session
   // Interview shares the same sessionGroupId (the anchor session's own id).
@@ -1644,7 +1644,7 @@ model Interview {
   roundSeq                Int?
   /// Set when HR schedules a round ahead of its turn — the reason is required
   /// so an out-of-order process is visible rather than silent.
-  outOfOrderReason        String?
+  outOfOrderReason        String?                   @db.LongText
   application             Application            @relation(fields: [applicationId], references: [id])
   candidateAssignedTest   CandidateAssignedTest? @relation(fields: [candidateAssignedTestId], references: [id])
   InterviewFeedback       InterviewFeedback[]
@@ -1673,7 +1673,7 @@ model InterviewPanelMember {
   // to cancel / reschedule. String (not enum) to match the codebase's
   // "String-enum constants" convention — allowed: PENDING / AVAILABLE / UNAVAILABLE.
   ackStatus String    @default("PENDING")
-  ackReason String?
+  ackReason String?                   @db.LongText
   ackAt     DateTime?
 
   interview Interview @relation(fields: [interviewId], references: [id], onDelete: Cascade)
@@ -1693,7 +1693,7 @@ model Offer {
   viewedAt       DateTime?
   signedAt       DateTime?
   declinedAt     DateTime?
-  declineReason  String?
+  declineReason  String?                   @db.LongText
   proposedJoinAt DateTime?
   // Deadline for the candidate to accept. Distinct from proposedJoinAt (the
   // joining date) — using the join date as the acceptance deadline made offers
@@ -1701,7 +1701,7 @@ model Offer {
   // expire at all. Defaulted on send; expireStaleOffers keys off this.
   validUntil     DateTime?
   joinOutcome    JoinOutcome?
-  noShowReason   String?
+  noShowReason   String?                   @db.LongText
   // Offer-letter contents (used to render the PDF + persisted for audit)
   ctc            Float? // Annual CTC in INR
   joinLocation   String? // city / branch / hospital
@@ -1860,7 +1860,7 @@ model Internship {
   startDate           DateTime
   endDate             DateTime?
   status              InternshipStatus       @default(ACTIVE)
-  notes               String?
+  notes               String?                   @db.LongText
   createdAt           DateTime               @default(now())
   updatedAt           DateTime               @default(now()) @updatedAt
   candidateName       String
@@ -1890,9 +1890,9 @@ model InternshipEvaluation {
   periodLabel    String? // e.g. "Week 2", "Month 1", "Final"
   evaluationDate DateTime                  @default(now())
   rating         Int? // 1-5
-  strengths      String?
-  areasToImprove String?
-  comments       String?
+  strengths      String?                   @db.LongText
+  areasToImprove String?                   @db.LongText
+  comments       String?                   @db.LongText
   recommendation InternshipRecommendation?
   createdAt      DateTime                  @default(now())
   updatedAt      DateTime                  @default(now()) @updatedAt
@@ -1909,7 +1909,7 @@ model InternshipStipend {
   amount       Int
   status       StipendStatus @default(PENDING)
   paidAt       DateTime?
-  notes        String?
+  notes        String?                   @db.LongText
   createdAt    DateTime      @default(now())
   updatedAt    DateTime      @default(now()) @updatedAt
   internship   Internship    @relation(fields: [internshipId], references: [id], onDelete: Cascade)
@@ -1947,7 +1947,7 @@ model CandidateAssignedTest {
   evaluatedAt    DateTime?
   // Same story — kept as String for forward-compat. Allowed: PASS / FAIL / null.
   reviewDecision String?
-  reviewNote     String?
+  reviewNote     String?                   @db.LongText
   reviewedAt     DateTime?
   reviewedBy     Int?
   application    Application    @relation(fields: [applicationId], references: [id])
@@ -1970,7 +1970,7 @@ model InterviewFeedback {
   attitude      Int?
   communication Int?
   average       Float?
-  notes         String?
+  notes         String?                   @db.LongText
   signature     String?
   status        InterviewFeedbackStatus @default(DRAFT)
   submittedAt   DateTime?
@@ -1992,7 +1992,7 @@ model InterviewHRReview {
   expectedSalary Int?
   grossOffer     Int?
   conclusion     String?
-  remarks        String?
+  remarks        String?                   @db.LongText
   reviewerUserId Int?
   reviewedAt     DateTime?
   createdAt      DateTime  @default(now())
@@ -2053,7 +2053,7 @@ model OvertimeApproval {
   managerId         Int?
   manuallyEntered   Boolean   @default(false)
   manualEntryBy     Int?
-  manualEntryReason String?
+  manualEntryReason String?                   @db.LongText
   employee          Employee  @relation(fields: [employeeId], references: [id])
 
   @@unique([employeeId, date], name: "employeeId_date")
@@ -2104,7 +2104,7 @@ model EmployeeSurvey {
 model SurveyQuestion {
   id           Int              @id @default(autoincrement())
   section      String
-  questionText String
+  questionText String                    @db.LongText
   orderNo      Int
   responses    SurveyResponse[]
 }
@@ -2113,7 +2113,7 @@ model SurveyResponse {
   id         Int            @id @default(autoincrement())
   surveyId   Int
   questionId Int
-  answer     String
+  answer     String                    @db.LongText
   question   SurveyQuestion @relation(fields: [questionId], references: [id])
   survey     EmployeeSurvey @relation(fields: [surveyId], references: [id])
 
@@ -2156,7 +2156,7 @@ model PerformanceQuestion {
   /// (e.g. "Professionalism / general aspects", "Competency").
   /// Same two-level shape SelfAppraisalQuestion already uses.
   section    String?
-  text       String
+  text       String                    @db.LongText
   orderNo    Int
   weight     Int?
   createdAt  DateTime                @default(now())
@@ -2181,7 +2181,7 @@ model PerformanceResponse {
   /// reviewer instead of a single shared one. "REVIEWER" is the default that
   /// existing single-score rows fall back to.
   reviewerRole String              @default("REVIEWER")
-  comments     String?
+  comments     String?                   @db.LongText
   createdAt    DateTime            @default(now())
   updatedAt    DateTime            @default(now()) @updatedAt
   department   Department          @relation(fields: [departmentId], references: [id])
@@ -2238,7 +2238,7 @@ model PerformanceFinalReview {
   cycle           String
   appreciations   String?
   talents         String?
-  overallComments String?
+  overallComments String?                   @db.LongText
   employeeSig     String?    @db.Text
   supervisorSig   String?    @db.Text
   hrSig           String?    @db.Text
@@ -2281,7 +2281,7 @@ model PerformanceEditRequest {
   status          String    @default("PENDING") // PENDING, APPROVED, REJECTED
   approvedBy      Int?
   approvedAt      DateTime?
-  rejectionReason String?
+  rejectionReason String?                   @db.LongText
   /// Set when the unlocked edit is actually saved.
   consumedAt      DateTime?
 
@@ -2343,7 +2343,7 @@ model ManpowerRequisition {
   requestDate           DateTime
   designation           String?
   reasonType            String
-  reasonDetails         String?
+  reasonDetails         String?                   @db.LongText
   vacancies             Int?
   minExperience         Int?
   maxExperience         Int?
@@ -2362,43 +2362,43 @@ model ManpowerRequisition {
   raisedBy              String?
   raisedBySign          String?   @db.LongText
   raisedByDate          DateTime?
-  raisedByComments      String?
+  raisedByComments      String?                   @db.LongText
   approvedByHoD         String?
   hodSign               String?   @db.LongText
   approvedByHoDDate     DateTime?
-  approvedByHoDComments String?
+  approvedByHoDComments String?                   @db.LongText
   approvedBySMO         String?
   smoSign               String?   @db.LongText
   approvedBySMODate     DateTime?
-  approvedBySMOComments String?
+  approvedBySMOComments String?                   @db.LongText
   receivedByHR          String?
   hrSign                String?   @db.LongText
   receivedByHRDate      DateTime?
-  receivedByHRComments  String?
+  receivedByHRComments  String?                   @db.LongText
   hrReferenceNo         String?
   salaryRange           String?
   source                String?
-  actionTaken           String?
+  actionTaken           String?                   @db.LongText
   closedOn              DateTime?
-  hrRemarks             String?
+  hrRemarks             String?                   @db.LongText
   status                String    @default("RAISED")
   createdAt             DateTime  @default(now())
   updatedAt             DateTime  @default(now()) @updatedAt
   departmentId          Int?
   eduOtherDetail        Boolean?
-  eduBachelorDetail     String?
-  eduDiplomaDetail      String?
-  eduMasterDetail       String?
-  eduSSCDetail          String?
+  eduBachelorDetail     String?                   @db.LongText
+  eduDiplomaDetail      String?                   @db.LongText
+  eduMasterDetail       String?                   @db.LongText
+  eduSSCDetail          String?                   @db.LongText
   title                 String?
   hodRejectedBy         String?
-  hodRejectedComments   String?
+  hodRejectedComments   String?                   @db.LongText
   hodRejectedDate       DateTime?
   hrRejectedBy          String?
-  hrRejectedComments    String?
+  hrRejectedComments    String?                   @db.LongText
   hrRejectedDate        DateTime?
   smoRejectedBy         String?
-  smoRejectedComments   String?
+  smoRejectedComments   String?                   @db.LongText
   smoRejectedDate       DateTime?
 
   // ── Withdrawn (by the raiser, or HR force-cancel for orphans) ──
@@ -2408,7 +2408,7 @@ model ManpowerRequisition {
   withdrawnBy      String?
   withdrawnByEmpId Int?
   withdrawnDate    DateTime?
-  withdrawnReason  String?
+  withdrawnReason  String?                   @db.LongText
 
   // ── Strong FKs back to the Employee table ───────────────────
   // Existing String columns (raisedBy, approvedByHoD, etc.) keep the
@@ -2604,7 +2604,7 @@ model TrainingFeedback {
   trainerRating  Int?
   contentQuality Int?
   relevance      Int?
-  suggestions    String?
+  suggestions    String?                   @db.LongText
   createdAt      DateTime @default(now())
   updatedAt      DateTime @default(now()) @updatedAt
   employee       Employee @relation(fields: [employeeId], references: [id])
@@ -2725,7 +2725,7 @@ model Incident {
   rootCause        String? @db.Text
   actionTaken      String? @db.Text // disciplinary / corrective action
   preventiveAction String? @db.Text
-  rejectionReason  String?
+  rejectionReason  String?                   @db.LongText
 
   // When outcome = FALSE_REPORT, capture whether HR took counter-action
   // against the reporter (filing a malicious complaint is itself misconduct
@@ -2788,7 +2788,7 @@ model Incident {
 model IncidentCategory {
   id                              Int      @id @default(autoincrement())
   name                            String   @unique
-  description                     String?
+  description                     String?                   @db.LongText
   defaultSeverity                 String? // pre-fill suggestion (LOW/MEDIUM/HIGH/CRITICAL)
   defaultSlaHours                 Int? // SLA in hours from reportedAt
   defaultAssigneeRoleId           Int? // role for auto-assign
@@ -3028,7 +3028,7 @@ model Holiday {
   calendarId  Int
   title       String
   date        DateTime
-  description String?
+  description String?                   @db.LongText
   isOptional  Boolean         @default(false)
   createdAt   DateTime        @default(now())
   updatedAt   DateTime        @default(now()) @updatedAt
@@ -3113,7 +3113,7 @@ model Sabbatical {
   employeeId Int
   startDate  DateTime
   endDate    DateTime
-  reason     String?
+  reason     String?                   @db.LongText
   status     SabbaticalStatus @default(ACTIVE)
   createdAt  DateTime         @default(now())
   updatedAt  DateTime         @updatedAt
@@ -3133,7 +3133,7 @@ model CompOffCredit {
   leaveId             Int?
   isManualGrant       Boolean   @default(false)
   grantedBy           Int?
-  grantReason         String?
+  grantReason         String?                   @db.LongText
   /// The CompOffRequest this credit was issued from. Null for HR's direct
   /// grants and for legacy credits auto-created before the approval flow.
   requestId           Int?
@@ -3217,7 +3217,7 @@ model ResignationClearanceItem {
   templateItemId Int?
   label          String
   status         ClearanceItemStatus @default(PENDING)
-  note           String?
+  note           String?                   @db.LongText
   decidedAt      DateTime?
   verifierId     Int?
 
@@ -3289,7 +3289,7 @@ model LeaveAccrual {
   accrualType  AccrualType
   daysCredited Float
   createdAt    DateTime    @default(now())
-  remarks      String?
+  remarks      String?                   @db.LongText
 
   employee  Employee  @relation(fields: [employeeId], references: [id])
   leaveType LeaveType @relation(fields: [leaveTypeId], references: [id])
@@ -3322,7 +3322,7 @@ model LeaveLedger {
   performedAt DateTime      @default(now()) // WHEN
   source      LedgerSource? // FROM WHERE (API, CRON, IMPORT)
 
-  remarks  String?
+  remarks  String?                   @db.LongText
   metadata Json? // EXTRA DETAILS (optional)
 
   createdAt DateTime @default(now())
@@ -3520,7 +3520,7 @@ model ProbationRecord {
   startDate  DateTime
   endDate    DateTime
   status     ProbationStatus
-  remarks    String?
+  remarks    String?                   @db.LongText
   decidedBy  Int?
   decidedOn  DateTime?
   createdAt  DateTime        @default(now())
@@ -4003,7 +4003,7 @@ model SalaryRevision {
   newCtc        Float
   percentage    Float
   effectiveFrom DateTime @default(now())
-  reason        String?
+  reason        String?                   @db.LongText
   createdBy     Int?
   createdAt     DateTime @default(now())
   employee      Employee @relation(fields: [employeeId], references: [id])
@@ -4018,7 +4018,7 @@ model PayrollRun {
   month       Int
   year        Int
   status      String            @default("DRAFT")
-  notes       String?
+  notes       String?                   @db.LongText
   processedBy Int
   createdAt   DateTime          @default(now())
   updatedAt   DateTime          @default(now()) @updatedAt
@@ -4103,7 +4103,7 @@ model Payslip {
   otherDeduction       Float      @default(0)
   totalDeductions      Float      @default(0)
   netPay               Float      @default(0)
-  remarks              String?
+  remarks              String?                   @db.LongText
   createdAt            DateTime   @default(now())
   updatedAt            DateTime   @default(now()) @updatedAt
   employee             Employee   @relation(fields: [employeeId], references: [id])
@@ -4161,7 +4161,7 @@ model WeeklyPerformanceReport {
   approvedDate  DateTime?
   declinedBy    Int?
   declinedDate  DateTime?
-  declineReason String?
+  declineReason String?                   @db.LongText
 
   // Management acknowledgement of an already-APPROVED report (separate from the approval chain).
   mgmtAcknowledgedAt DateTime?
@@ -4225,7 +4225,7 @@ model WeeklyTaskEntry {
 
 model WeeklyRatingQuestion {
   id            Int      @id @default(autoincrement())
-  text          String
+  text          String                    @db.LongText
   isDefault     Boolean  @default(false)
   isActive      Boolean  @default(true)
   displayOrder  Int      @default(0)
@@ -4274,7 +4274,7 @@ model WeeklyRatingAnswer {
   ratingId   Int
   questionId Int
   score      Int // 1-10
-  remarks    String?
+  remarks    String?                   @db.LongText
 
   rating   WeeklyPerformanceRating @relation(fields: [ratingId], references: [id], onDelete: Cascade)
   question WeeklyRatingQuestion    @relation(fields: [questionId], references: [id])
@@ -4299,7 +4299,7 @@ model Incentive {
   approvedAt    DateTime?
   rejectedBy    Int?
   rejectedAt    DateTime?
-  rejectReason  String?
+  rejectReason  String?                   @db.LongText
   source        String    @default("MANUAL") // MANUAL (HR), REQUEST (Manager)
   remarks       String?   @db.Text
   createdAt     DateTime  @default(now())
@@ -4353,7 +4353,7 @@ model LoanRepayment {
   amount     Float
   paidOn     DateTime
   mode       String? // SALARY_DEDUCTION, CASH, BANK_TRANSFER
-  remarks    String?
+  remarks    String?                   @db.LongText
   createdAt  DateTime @default(now())
 
   // Set when the repayment was recovered through a payroll run, so deleting or
@@ -4549,7 +4549,7 @@ model EmployeeAuditLog {
   changedFields         Json? // ['designation','salary'] — denorm for fast filters
   changedBy             Int? // who made the change (null = system / cron)
   changedAt             DateTime @default(now())
-  reason                String? // free text — "Annual cycle", "Typo", etc.
+  reason                String?                   @db.LongText // free text — "Annual cycle", "Typo", etc.
   source                String? // WEB / IMPORT / MIGRATION / SYSTEM / PROMOTION / RESIGNATION / ONBOARDING
   causedByPromotionId   Int? // backlink to a promotion record if this change came from one
   causedByResignationId Int? // backlink to a resignation record
@@ -4725,8 +4725,8 @@ model Company {
   lwfRegistrationNumber String?
 
   // Registered address + authorised signatory, used on generated documents.
-  addressLine1         String?
-  addressLine2         String?
+  addressLine1         String?                   @db.LongText
+  addressLine2         String?                   @db.LongText
   city                 String?
   state                String?
   pincode              String?
@@ -4784,7 +4784,7 @@ model StatutoryConfig {
   id            Int      @id @default(autoincrement())
   companyId     Int
   effectiveFrom DateTime
-  notes         String?
+  notes         String?                   @db.LongText
 
   // ── Provident Fund ─────────────────────────────────────────────────────────
   pfEnabled                Boolean @default(true)
@@ -4936,14 +4936,14 @@ model TaxDeclarationItem {
   declarationId Int
   section       String
   category      String // "LIC Premium", "PPF", "ELSS", ...
-  description   String?
+  description   String?                   @db.LongText
 
   declaredAmount Float @default(0)
   approvedAmount Float @default(0)
 
   proofUrl    String?
   proofStatus String  @default("PENDING") // PENDING | VERIFIED | REJECTED
-  remarks     String?
+  remarks     String?                   @db.LongText
 
   createdAt   DateTime       @default(now())
   updatedAt   DateTime       @default(now()) @updatedAt
@@ -5061,7 +5061,7 @@ model SalaryArrear {
   appliedPayslipId Int?
   appliedAt        DateTime?
 
-  reason     String?
+  reason     String?                   @db.LongText
   computedBy Int?
   createdAt  DateTime @default(now())
   updatedAt  DateTime @default(now()) @updatedAt
@@ -5133,7 +5133,7 @@ model LetterIssued {
   emailedAt DateTime?
   /// ISSUED | EMAILED | REVOKED
   status    String    @default("ISSUED")
-  remarks   String?
+  remarks   String?                   @db.LongText
 
   template LetterTemplate? @relation(fields: [templateId], references: [id])
   employee Employee        @relation(fields: [employeeId], references: [id])
@@ -5218,13 +5218,13 @@ model AssetAllocation {
   allocatedOn DateTime  @default(now())
   allocatedBy Int?
   dueOn       DateTime?
-  purpose     String?
+  purpose     String?                   @db.LongText
 
   returnedOn      DateTime?
   returnedTo      Int?
   /// GOOD | MINOR_DAMAGE | MAJOR_DAMAGE | LOST — drives whether a recovery
   /// amount is charged in the full and final settlement.
-  returnCondition String?
+  returnCondition String?                   @db.LongText
   /// Amount to recover from the employee, carried into FnF.
   recoveryAmount  Float     @default(0)
   recoveryWaived  Boolean   @default(false)

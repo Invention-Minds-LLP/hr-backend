@@ -9,7 +9,7 @@
 
 import { Request, Response } from 'express';
 import { prisma } from '../../lib/prisma';
-import { AuthenticatedRequest } from '../../middleware/authMiddleware';
+import { AuthenticatedRequest, hasPermission } from '../../middleware/authMiddleware';
 import { currentEmployeeId } from '../../lib/currentUser';
 import { resolveCompanyId, coerceCompanyId } from '../../lib/company';
 import { sendMail } from '../../lib/mailer';
@@ -366,6 +366,13 @@ export const downloadIssuedLetter = async (req: AuthenticatedRequest, res: Respo
       },
     });
     if (!record) return res.status(404).json({ message: 'Letter not found' });
+
+    // Your own letter (from "My letters"), or Letters staff. Anyone could
+    // previously download any issued letter by id.
+    const callerEmpId = Number(req.user?.empId ?? 0);
+    if (callerEmpId !== record.employee?.id && !(await hasPermission(req, 'admin.letters.view'))) {
+      return res.status(403).json({ message: 'You can only download your own letters' });
+    }
 
     const letterheadPath = path.join(
       process.cwd(),

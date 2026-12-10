@@ -6,10 +6,55 @@ import { prisma } from "../../lib/prisma";
 import { createNotification } from "../notifications/notifications.controller";
 import { findActiveCommittee, getCommitteeMemberEmpIds } from "../committee/committee.controller";
 
+const NAME_SELECT = { select: { id: true, firstName: true, lastName: true, employeeCode: true } } as const;
+
+const callerId = (req: Request) => Number((req as any).user?.empId ?? 0);
+
+/** HR Manager / Admin / Management see every grievance (same rule as the list). */
+function isGrievancePrivileged(req: Request): boolean {
+  const user = (req as any).user;
+  const role = String(user?.role ?? '').toUpperCase();
+  const roleId = Number(user?.roleId);
+  return ['HR_MANAGER', 'ADMIN', 'MANAGEMENT'].includes(role) || roleId === 1 || roleId === 4;
+}
+
+/**
+ * Who handles a case: active members of the committee it is bound to, or —
+ * when it has none — the HR department (who got the filing notification).
+ */
+async function handlesCase(me: number, committeeId: number | null | undefined): Promise<boolean> {
+  if (!me) return false;
+  if (committeeId) {
+    const m = await (prisma as any).committeeMember.findFirst({
+      where: { employeeId: me, committeeId, isActive: true },
+      select: { id: true },
+    });
+    return !!m;
+  }
+  const emp = await prisma.employee.findUnique({ where: { id: me }, select: { departmentId: true } });
+  return emp?.departmentId === 1;
+}
+
+export async function canHandleGrievance(req: Request, grievanceId: number): Promise<boolean> {
+  if (isGrievancePrivileged(req)) return true;
+  const g = await prisma.grievance.findUnique({ where: { id: grievanceId }, select: { committeeId: true } });
+  return !!g && handlesCase(callerId(req), g.committeeId);
+}
+
+async function canHandlePosh(req: Request, poshCaseId: number): Promise<boolean> {
+  const c = await prisma.poshCase.findUnique({ where: { id: poshCaseId }, select: { committeeId: true } });
+  return !!c && handlesCase(callerId(req), c.committeeId);
+}
+
 // --- Create grievance
 export const createGrievance = asyncHandler(async (req: Request, res: Response) => {
   const {  title, description, category } = req.body;
-  let employeeId = Number(req.body.employeeId);
+  // Raised by the caller — the body's employeeId let anyone file in someone else's name.
+  const employeeId = callerId(req);
+  if (!employeeId) {
+    res.status(403).json({ error: "Only employees can raise a grievance" });
+    return;
+  }
 
   // Bind the case to the active Grievance Committee (if one is configured).
   // If no committee is set up, we still create the case and fall back to the
@@ -74,8 +119,8 @@ export const listGrievances = asyncHandler(async (req: Request, res: Response) =
   const grievances = await prisma.grievance.findMany({
     where,
     include: {
-      employee: true,
-      comments: { include: { employee: true } },
+      employee: NAME_SELECT,
+      comments: { include: { employee: NAME_SELECT } },
       // Committee handling this grievance (with the active member list) so the
       // UI can show "Handled by: Grievance Committee 2026" + roster.
       committee: {
@@ -97,7 +142,17 @@ export const listGrievances = asyncHandler(async (req: Request, res: Response) =
 export const addGrievanceComment = asyncHandler(async (req: Request, res: Response) => {
   const grievanceId = Number(req.params.id);
   const { comment } = req.body;
-  let employeeId = Number(req.body.employeeId);
+  // Comment as yourself, on a grievance you raised or handle.
+  const employeeId = callerId(req);
+  const owner = await prisma.grievance.findUnique({ where: { id: grievanceId }, select: { employeeId: true } });
+  if (!owner) {
+    res.status(404).json({ error: "Grievance not found" });
+    return;
+  }
+  if (owner.employeeId !== employeeId && !(await canHandleGrievance(req, grievanceId))) {
+    res.status(403).json({ error: "Forbidden" });
+    return;
+  }
   const c = await prisma.grievanceComment.create({
     data: { grievanceId, employeeId, comment }
   });
@@ -115,6 +170,10 @@ export const addGrievanceComment = asyncHandler(async (req: Request, res: Respon
 export const updateGrievanceStatus = asyncHandler(async (req: Request, res: Response) => {
   const grievanceId = Number(req.params.id);
   const { status } = req.body;
+  if (!(await canHandleGrievance(req, grievanceId))) {
+    res.status(403).json({ error: "Only the committee handling this grievance can change its status" });
+    return;
+  }
   const g = await prisma.grievance.update({
     where: { id: grievanceId },
     data: { status }
@@ -127,16 +186,24 @@ export const updateGrievanceStatus = asyncHandler(async (req: Request, res: Resp
 });
 export const createAcknowledgement = async (req: Request, res: Response) => {
   try {
-    const { employeeId, grievanceId, poshCaseId } = req.body;
+    const { grievanceId, poshCaseId } = req.body;
+    // Acknowledge as yourself, and only a case you handle.
+    const employeeId = callerId(req);
 
     if (!employeeId) {
-      return res.status(400).json({ message: "employeeId is required" });
+      return res.status(403).json({ message: "Forbidden" });
     }
 
     if (!grievanceId && !poshCaseId) {
       return res
         .status(400)
         .json({ message: "Either grievanceId or poshCaseId must be provided" });
+    }
+    const allowed = grievanceId
+      ? await canHandleGrievance(req, Number(grievanceId))
+      : await canHandlePosh(req, Number(poshCaseId));
+    if (!allowed) {
+      return res.status(403).json({ message: "Forbidden" });
     }
 
     // Prevent duplicate acknowledgment
@@ -183,8 +250,8 @@ export const getAcknowledgementsByEmployee = async (
     const acknowledgements = await prisma.complaintAcknowledgement.findMany({
       where: { employeeId: Number(employeeId) },
       include: {
-        grievance: true,
-        poshCase: true,
+        grievance: { select: { id: true, title: true, status: true, createdAt: true } },
+        poshCase: { select: { id: true, status: true, createdAt: true } },
       },
       orderBy: { acknowledgedAt: "desc" },
     });
@@ -201,10 +268,11 @@ export const getAcknowledgementsByEmployee = async (
  */
 export const checkAcknowledgement = async (req: Request, res: Response) => {
   try {
-    const { employeeId, grievanceId, poshCaseId } = req.query;
+    const { grievanceId, poshCaseId } = req.query;
+    const employeeId = callerId(req);
 
     if (!employeeId) {
-      return res.status(400).json({ message: "employeeId is required" });
+      return res.status(403).json({ message: "Forbidden" });
     }
 
     const ack = await prisma.complaintAcknowledgement.findFirst({
@@ -224,22 +292,28 @@ export const checkAcknowledgement = async (req: Request, res: Response) => {
 
 export const getUnacknowledgedComplaints = async (req: Request, res: Response) => {
   try {
-    const employeeId = Number(req.params.employeeId);
-    if (!employeeId) return res.status(400).json({ message: "employeeId required" });
+    // Always the caller's own queue; the :employeeId in the path is ignored
+    // (it let anyone pull every open case by passing an HR employee's id).
+    const employeeId = callerId(req);
+    if (!employeeId) return res.status(403).json({ message: "Forbidden" });
 
-    // Step 1️⃣: Check if employee belongs to HR department
-    const employee = await prisma.employee.findUnique({
-      where: { id: employeeId },
-      include: { Department: true },
+    // Cases this caller handles: those bound to a committee they actively sit
+    // on, plus — for HR department staff — cases with no committee. Before,
+    // every HR employee was shown every grievance and every POSH case.
+    const me = await prisma.employee.findUnique({ where: { id: employeeId }, select: { departmentId: true } });
+    const memberships = await (prisma as any).committeeMember.findMany({
+      where: { employeeId, isActive: true },
+      select: { committeeId: true },
     });
-
-    if (!employee) return res.status(404).json({ message: "Employee not found" });
-    console.log("Employee Department:", employee.Department?.name);
-
-    if (!employee.Department || employee.Department.name!== "Human Resources") {
-      // Not an HR user → no need to show any complaints
+    const myCommitteeIds: number[] = memberships.map((m: any) => Number(m.committeeId));
+    const isHrDept = me?.departmentId === 1;
+    if (!isHrDept && myCommitteeIds.length === 0) {
       return res.json({ grievances: [], poshCases: [] });
     }
+    const handledScope: any[] = [
+      ...(myCommitteeIds.length ? [{ committeeId: { in: myCommitteeIds } }] : []),
+      ...(isHrDept ? [{ committeeId: null }] : []),
+    ];
 
     // Step 2️⃣: Fetch already acknowledged complaint IDs
     const acknowledgements = await prisma.complaintAcknowledgement.findMany({
@@ -259,18 +333,23 @@ export const getUnacknowledgedComplaints = async (req: Request, res: Response) =
     const grievances = await prisma.grievance.findMany({
       where: {
         NOT: { id: { in: acknowledgedGrievanceIds } },
+        OR: handledScope,
       },
-      include: { employee: true },
+      include: { employee: NAME_SELECT },
       orderBy: { createdAt: "desc" },
     });
 
     const poshCases = await prisma.poshCase.findMany({
       where: {
         NOT: { id: { in: acknowledgedPoshIds } },
+        OR: handledScope,
+        // A party to a case never acknowledges it as a handler.
+        complainantId: { not: employeeId },
+        accusedId: { not: employeeId },
       },
       include: {
-        complainant: true,
-        accused: true,
+        complainant: NAME_SELECT,
+        accused: NAME_SELECT,
       },
       orderBy: { createdAt: "desc" },
     });
@@ -291,6 +370,9 @@ export const getUnacknowledgedComplaints = async (req: Request, res: Response) =
  * Employee) are tracked — externals acknowledge out-of-band today.
  */
 export const getGrievanceCommitteeAcks = async (req: Request, res: Response) => {
+  if (!(await canHandleGrievance(req, Number(req.params.id)))) {
+    return res.status(403).json({ message: "Forbidden" });
+  }
   return getCaseCommitteeAcks(res, { grievanceId: Number(req.params.id) });
 };
 export const getPoshCommitteeAcks = async (req: Request, res: Response) => {

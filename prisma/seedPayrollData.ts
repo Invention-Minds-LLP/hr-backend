@@ -57,13 +57,15 @@ function professionalTax(gross: number): number {
 
 // Monthly salary bands chosen to land across all CTC buckets used by the
 // readiness card (<20k, 20-40k, 40-60k, 60-1L, >1L).
+// lta / mobileInternet / mealFuel are the working-sheet fixed monthly
+// components (paid in full, not prorated). CTC = gross + PF-employer + these.
 const SALARY_BANDS = [
-  { basic: 9000,  hra: 3600,  medicalAllowance: 1250, travelAllowance: 1600, specialAllowance: 1500, otherAllowances: 500,  tdsMonthly: 0 },     // ~17k
-  { basic: 14000, hra: 5600,  medicalAllowance: 1250, travelAllowance: 1600, specialAllowance: 4000, otherAllowances: 1000, tdsMonthly: 0 },     // ~27k
-  { basic: 22000, hra: 8800,  medicalAllowance: 1250, travelAllowance: 1600, specialAllowance: 7000, otherAllowances: 2000, tdsMonthly: 1500 },  // ~42k
-  { basic: 30000, hra: 12000, medicalAllowance: 1250, travelAllowance: 1600, specialAllowance: 9000, otherAllowances: 3000, tdsMonthly: 3000 },  // ~57k
-  { basic: 45000, hra: 18000, medicalAllowance: 1250, travelAllowance: 1600, specialAllowance: 12000, otherAllowances: 5000, tdsMonthly: 6000 }, // ~83k
-  { basic: 70000, hra: 28000, medicalAllowance: 1250, travelAllowance: 1600, specialAllowance: 20000, otherAllowances: 8000, tdsMonthly: 12000 },// ~129k
+  { basic: 9000,  hra: 3600,  medicalAllowance: 1250, travelAllowance: 1600, specialAllowance: 1500, otherAllowances: 500,  tdsMonthly: 0,     lta: 0,     mobileInternet: 500,  mealFuel: 1000 }, // ~17k
+  { basic: 14000, hra: 5600,  medicalAllowance: 1250, travelAllowance: 1600, specialAllowance: 4000, otherAllowances: 1000, tdsMonthly: 0,     lta: 1000,  mobileInternet: 750,  mealFuel: 1500 }, // ~27k
+  { basic: 22000, hra: 8800,  medicalAllowance: 1250, travelAllowance: 1600, specialAllowance: 7000, otherAllowances: 2000, tdsMonthly: 1500,  lta: 2000,  mobileInternet: 1000, mealFuel: 2000 }, // ~42k
+  { basic: 30000, hra: 12000, medicalAllowance: 1250, travelAllowance: 1600, specialAllowance: 9000, otherAllowances: 3000, tdsMonthly: 3000,  lta: 3000,  mobileInternet: 1000, mealFuel: 2500 }, // ~57k
+  { basic: 45000, hra: 18000, medicalAllowance: 1250, travelAllowance: 1600, specialAllowance: 12000, otherAllowances: 5000, tdsMonthly: 6000, lta: 5000,  mobileInternet: 1500, mealFuel: 3000 }, // ~83k
+  { basic: 70000, hra: 28000, medicalAllowance: 1250, travelAllowance: 1600, specialAllowance: 20000, otherAllowances: 8000, tdsMonthly: 12000,lta: 8000,  mobileInternet: 2000, mealFuel: 3500 }, // ~129k
 ];
 
 const LOAN_TYPES = ["SALARY_ADVANCE", "PERSONAL", "EMERGENCY", "OTHER"];
@@ -98,8 +100,9 @@ async function main() {
   const delLoans = await prisma.loan.deleteMany({ where: { remarks: MARKER } });
   const delIncentives = await prisma.incentive.deleteMany({ where: { remarks: MARKER } });
   const delOt = await prisma.overtimeApproval.deleteMany({ where: { manualEntryReason: MARKER } });
+  const delAtt = await prisma.attendance.deleteMany({ where: { reason: MARKER } });
   console.log(
-    `Cleanup: ${delPayslips.count} payslips, ${delRuns.count} runs, ${delLoans.count} loans, ${delIncentives.count} incentives, ${delOt.count} OT removed.`
+    `Cleanup: ${delPayslips.count} payslips, ${delRuns.count} runs, ${delLoans.count} loans, ${delIncentives.count} incentives, ${delOt.count} OT, ${delAtt.count} attendance removed.`
   );
 
   // ── 2. SALARY STRUCTURES (only where missing) ───────────────
@@ -127,6 +130,9 @@ async function main() {
         travelAllowance: band.travelAllowance,
         specialAllowance: band.specialAllowance,
         otherAllowances: band.otherAllowances,
+        lta: band.lta,
+        mobileInternet: band.mobileInternet,
+        mealFuel: band.mealFuel,
         pfApplicable: true,
         esiApplicable: gross <= 21000,
         ptApplicable: true,
@@ -137,6 +143,47 @@ async function main() {
     createdStructures++;
   }
   console.log(`Salary structures created: ${createdStructures} (left ${withoutStructureCount} employees without).`);
+
+  // Backfill working-sheet fixed components on ALL structured employees (safe —
+  // touches only lta/mobileInternet/mealFuel), so pre-existing structures from
+  // earlier seed runs also carry them. Band is derived from the basic value.
+  const allStructures = await prisma.salaryStructure.findMany({ select: { employeeId: true, basic: true } });
+  for (const s of allStructures) {
+    const band = SALARY_BANDS.reduce((best, b) => (Math.abs(b.basic - s.basic) < Math.abs(best.basic - s.basic) ? b : best), SALARY_BANDS[0]);
+    await prisma.salaryStructure.update({
+      where: { employeeId: s.employeeId },
+      data: { lta: band.lta, mobileInternet: band.mobileInternet, mealFuel: band.mealFuel },
+    });
+  }
+  console.log(`Working-sheet components (LTA / Mobile / Meal) backfilled on ${allStructures.length} structures.`);
+
+  // ── 2b. BANK DETAILS (upsert; leave the last 2 without → blank bank cells) ──
+  const bankTargets = allStructures.map((s) => s.employeeId).slice(0, Math.max(0, allStructures.length - 2));
+  const IFSC_LIST = ["HDFC0001234", "ICIC0004567", "SBIN0007890", "AXIS0002345", "KKBK0006789"];
+  let bankCount = 0;
+  for (let i = 0; i < bankTargets.length; i++) {
+    const empId = bankTargets[i];
+    const emp = await prisma.employee.findUnique({
+      where: { id: empId },
+      select: { firstName: true, lastName: true },
+    });
+    await prisma.employeeBankDetail.upsert({
+      where: { employeeId: empId },
+      create: {
+        employeeId: empId,
+        bankAccountNumber: String(50100000000000 + empId * 137 + rand(10, 99)),
+        ifscCode: IFSC_LIST[i % IFSC_LIST.length],
+        nameOnAccount: `${emp?.firstName ?? ""} ${emp?.lastName ?? ""}`.trim(),
+      },
+      update: {
+        bankAccountNumber: String(50100000000000 + empId * 137 + rand(10, 99)),
+        ifscCode: IFSC_LIST[i % IFSC_LIST.length],
+        nameOnAccount: `${emp?.firstName ?? ""} ${emp?.lastName ?? ""}`.trim(),
+      },
+    });
+    bankCount++;
+  }
+  console.log(`Bank details upserted: ${bankCount} (left 2 without).`);
 
   // Employees that now have a structure → eligible for payslips
   const structured = await prisma.salaryStructure.findMany({
@@ -150,22 +197,29 @@ async function main() {
   // ── 3. PAYROLL RUNS + PAYSLIPS (last 6 months) ──────────────
   let runCount = 0;
   let payslipCount = 0;
-  for (let back = 5; back >= 0; back--) {
+  let payslipUpdated = 0;
+  let attendanceCount = 0;
+  // back = 5..0 → last 6 months, PUBLISHED (snapshot export + dashboard cards).
+  // back = -1  → next month, DRAFT (template export with live formulas).
+  for (let back = 5; back >= -1; back--) {
     const d = new Date(now.getFullYear(), now.getMonth() - back, 1);
     const month = d.getMonth() + 1;
     const year = d.getFullYear();
+    const status = back < 0 ? "DRAFT" : "PUBLISHED";
+    const seedAttendance = back >= 0 && back <= 2; // real attendance for recent 3 months
 
     // Reuse a run if one already exists for this month/year; else create a demo run.
     let run = await prisma.payrollRun.findUnique({ where: { month_year: { month, year } } });
     if (!run) {
       run = await prisma.payrollRun.create({
-        data: { month, year, status: "PUBLISHED", notes: MARKER, processedBy },
+        data: { month, year, status, notes: MARKER, processedBy },
       });
       runCount++;
     }
 
     const workingDays = calendarWorkingDays(year, month);
-    const payslips: any[] = [];
+    const totalDays = daysInMonth(year, month);
+    const attendanceRows: any[] = [];
     for (const sal of structured) {
       const gross =
         sal.basic + sal.hra + sal.medicalAllowance + sal.travelAllowance +
@@ -186,26 +240,80 @@ async function main() {
       const esiEmployer = sal.esiApplicable && gross <= 21000 ? round2(gross * 0.0325) : 0;
       const pt = sal.ptApplicable ? professionalTax(earnedGross) : 0;
       const tds = sal.tdsMonthly ?? 0;
-      const totalDeductions = round2(pfEmployee + esiEmployee + pt + tds);
+
+      // Working-sheet input columns — varied spread so snapshot export shows
+      // realistic non-zero values across employees.
+      const variableIncentive = Math.random() < 0.4 ? rand(1, 8) * 1000 : 0;
+      const salaryRevisionArrear = Math.random() < 0.15 ? rand(1, 8) * 1000 : 0;
+      const otherAddition = Math.random() < 0.1 ? rand(1, 6) * 500 : 0;
+      const petrolReimb = Math.random() < 0.3 ? rand(1, 8) * 500 : 0;
+      const driverReimb = Math.random() < 0.1 ? rand(2, 8) * 1000 : 0;
+      const advanceRecovery = Math.random() < 0.2 ? rand(1, 5) * 1000 : 0;
+      const otherDeduction = Math.random() < 0.1 ? rand(1, 10) * 200 : 0;
+
+      const totalDeductions = round2(pfEmployee + esiEmployee + pt + tds + advanceRecovery + otherDeduction);
       const netPay = round2(earnedGross + overtimePay - totalDeductions);
 
-      payslips.push({
-        employeeId: sal.employeeId, payrollRunId: run.id, month, year,
-        workingDays, presentDays, leaveDays: 0, lopDays,
-        overtimeHours, overtimePay,
-        basic: sal.basic, hra: sal.hra, medicalAllowance: sal.medicalAllowance,
-        travelAllowance: sal.travelAllowance, specialAllowance: sal.specialAllowance,
-        otherAllowances: sal.otherAllowances, grossEarnings: earnedGross,
-        pfEmployee, pfEmployer, esiEmployee, esiEmployer,
-        professionalTax: pt, tds, totalDeductions, netPay, remarks: MARKER,
+      const wsInputs = {
+        variableIncentive, salaryRevisionArrear, otherAddition,
+        petrolReimb, driverReimb, advanceRecovery, otherDeduction,
+      };
+
+      // A run may already carry REAL payslips (existing HR runs). Never clobber
+      // those core amounts and never tag them MARKER (cleanup would delete them)
+      // — only enrich the new working-sheet input columns for export testing.
+      const existingPs = await prisma.payslip.findUnique({
+        where: { employeeId_payrollRunId: { employeeId: sal.employeeId, payrollRunId: run.id } },
+        select: { id: true, remarks: true },
       });
+      if (existingPs) {
+        await prisma.payslip.update({ where: { id: existingPs.id }, data: wsInputs });
+        payslipUpdated++;
+      } else {
+        await prisma.payslip.create({
+          data: {
+            employeeId: sal.employeeId, payrollRunId: run.id, month, year,
+            workingDays, presentDays, leaveDays: 0, lopDays,
+            overtimeHours, overtimePay,
+            basic: sal.basic, hra: sal.hra, medicalAllowance: sal.medicalAllowance,
+            travelAllowance: sal.travelAllowance, specialAllowance: sal.specialAllowance,
+            otherAllowances: sal.otherAllowances, grossEarnings: earnedGross,
+            pfEmployee, pfEmployer, esiEmployee, esiEmployer,
+            professionalTax: pt, tds, ...wsInputs,
+            totalDeductions, netPay, remarks: MARKER,
+          },
+        });
+        payslipCount++;
+      }
+
+      // Real attendance rows for this employee/month, consistent with lopDays:
+      // Sundays → WEEK_OFF, working days → PRESENT, then flip `lopDays` random
+      // working days to ABSENT.
+      if (seedAttendance) {
+        const absentDays = new Set<number>();
+        while (absentDays.size < lopDays) {
+          const day = rand(1, totalDays);
+          if (new Date(year, month - 1, day).getDay() !== 0) absentDays.add(day);
+        }
+        for (let day = 1; day <= totalDays; day++) {
+          const dow = new Date(year, month - 1, day).getDay();
+          const st = dow === 0 ? "WEEK_OFF" : absentDays.has(day) ? "ABSENT" : "PRESENT";
+          attendanceRows.push({
+            employeeId: sal.employeeId,
+            date: new Date(year, month - 1, day),
+            status: st,
+            reason: MARKER,
+            source: "MOBILE",
+          });
+        }
+      }
     }
-    if (payslips.length) {
-      const r = await prisma.payslip.createMany({ data: payslips });
-      payslipCount += r.count;
+    if (attendanceRows.length) {
+      const a = await prisma.attendance.createMany({ data: attendanceRows, skipDuplicates: true });
+      attendanceCount += a.count;
     }
   }
-  console.log(`Payroll runs created: ${runCount}; payslips created: ${payslipCount}.`);
+  console.log(`Payroll runs created: ${runCount}; payslips created: ${payslipCount}, enriched (existing): ${payslipUpdated}; attendance rows created: ${attendanceCount}.`);
 
   // ── 4. LOANS + REPAYMENTS ───────────────────────────────────
   // status spread: PENDING, APPROVED, ACTIVE x5, CLOSED x2, REJECTED

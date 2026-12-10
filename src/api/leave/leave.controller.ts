@@ -3,12 +3,13 @@ import { Request, Response } from "express";
 import axios from "axios";
 // const prisma = new PrismaClient();
 import { prisma } from "../../lib/prisma";
+import { MGMT_DASHBOARD_EMPID_ALLOWLIST } from "../../lib/permissions";
 import { createNotification } from "../notifications/notifications.controller";
 import cron from "node-cron";
 import { Prisma } from "@prisma/client";
 import formidable from "formidable";
 import { File } from "formidable";
-import * as XLSX from "xlsx";
+import { readSheetRows } from "../../lib/excel";
 import pLimit from "p-limit";
 import { PermissionType } from "@prisma/client";
 import fs from "fs";
@@ -1391,6 +1392,27 @@ export const updateLeaveStatus = async (req: AuthenticatedRequest, res: Response
     // every branch below re-checks that this specific caller is entitled to
     // act on this specific employee before writing anything.
     const approverId = Number(req.user?.empId ?? 0);
+    if (!approverId) return res.status(403).json({ error: "Only employees can act on leave requests" });
+
+    // The HR_MANAGER and MANAGEMENT steps were decided by the `role` string in
+    // the body alone, so any employee could send role:"HR_MANAGER" and give the
+    // final approval — including on their own leave. Verify the claim against
+    // the caller's actual role. (INCHARGE / REPORTING_MANAGER are already
+    // checked by identity in the branches below.) Mirrors how the web app picks
+    // the label: role name "HR"/"HR Manager" → HR_MANAGER, roleId 4 → MANAGEMENT.
+    const approverRow = await prisma.employee.findUnique({
+      where: { id: approverId },
+      select: { roleId: true, role: { select: { name: true } } },
+    });
+    const approverRoleName = String(approverRow?.role?.name ?? "").trim().toUpperCase();
+    const isHrApprover = approverRow?.roleId === 1 || ["HR", "HR MANAGER", "HR_MANAGER"].includes(approverRoleName);
+    const isMgmtApprover = approverRow?.roleId === 4 || MGMT_DASHBOARD_EMPID_ALLOWLIST.includes(approverId);
+    if (role === "HR_MANAGER" && !isHrApprover) {
+      return res.status(403).json({ error: "Only HR can give the HR approval" });
+    }
+    if (role === "MANAGEMENT" && !isMgmtApprover) {
+      return res.status(403).json({ error: "Only Management can give the Management approval" });
+    }
 
     const approved = status === "Approved";
 
@@ -1416,6 +1438,11 @@ export const updateLeaveStatus = async (req: AuthenticatedRequest, res: Response
         }
 
         const emp = leave.employee;
+        // Nobody decides their own leave at any step (an HR Manager or
+        // Management user previously could). Employees withdraw via /cancel.
+        if (emp.id === approverId) {
+          return { kind: "ERR" as const, status: 403, body: { error: "You cannot approve or decline your own leave" } };
+        }
         const roleId = emp.roleId;
         const deptId = emp.departmentId;
         const isHRDept = deptId === 1;
@@ -2398,7 +2425,8 @@ async function findWeeklyTypeConflict(
   end: Date,
   excludeRequestId?: number,
 ): Promise<{ leaveType: { name: string }; startDate: Date; endDate: Date } | null> {
-  const WEEKLY_RULE_EXEMPT = ['RH', 'CO'];
+  // Maternity is a long statutory absence — it neither blocks nor is blocked.
+  const WEEKLY_RULE_EXEMPT = ['RH', 'CO', 'Maternity Leave'];
   // The leave being applied for is itself exempt → no restriction.
   if (WEEKLY_RULE_EXEMPT.includes(leaveTypeName)) return null;
 
@@ -4324,9 +4352,7 @@ export const bulkUploadLeaveBalancesExcel = async (req: Request, res: Response) 
       // =========================
       // 📥 READ EXCEL
       // =========================
-      const workbook = XLSX.readFile(fileObj.filepath);
-      const sheet = workbook.Sheets[workbook.SheetNames[0]];
-      const rows: any[] = XLSX.utils.sheet_to_json(sheet);
+      const { rows } = await readSheetRows(fileObj.filepath) as { rows: any[] };
 
       // =========================
       // 🔧 PREP DATA

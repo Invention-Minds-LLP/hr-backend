@@ -24,7 +24,7 @@
 //  that says it cannot.
 // ─────────────────────────────────────────────────────────────────────────────
 
-import { StatutoryRates, professionalTaxFor, pfWageFor, PtSlab } from './statutory';
+import { StatutoryRates, professionalTaxFor, pfWageFor, pfEmployerWageFor, PtSlab } from './statutory';
 
 /** SalaryStructure columns a template may drive. */
 export const PERCENTAGE_KEYS = [
@@ -229,7 +229,7 @@ export function ctcFromGross(
 
 function employerPfOn(basic: number, template: TemplateLike, rates: StatutoryRates): number {
   if (!rates.pfEnabled || template.pfApplicable === false) return 0;
-  const wage = pfWageFor(basic, rates);
+  const wage = pfEmployerWageFor(basic, rates);
   return round2(wage * (rates.pfEmployerRate / 100));
 }
 
@@ -266,7 +266,8 @@ export function grossFromCtc(
   // Uncapped: employer PF scales with gross.
   const uncappedGross = round2((ctc - fixed) / (1 + pfRate * basicPct));
 
-  if (!pfOn || !rates.pfCapAtCeiling) return Math.max(0, uncappedGross);
+  // CTC carries the EMPLOYER share, so an employer-only cap bends it too.
+  if (!pfOn || !(rates.pfCapAtCeiling || rates.pfEmployerCapAtCeiling)) return Math.max(0, uncappedGross);
 
   // Capped: if basic at this gross is above the ceiling, employer PF is a flat
   // amount and gross is simply CTC − fixed − thatFlatAmount.

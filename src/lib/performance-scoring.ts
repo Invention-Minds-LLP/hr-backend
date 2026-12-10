@@ -242,3 +242,77 @@ export function bandFor(total: number, maxMarks: number, bands: ScoreBand[] = DE
   }
   return bands[bands.length - 1]?.label ?? null;
 }
+
+// ── The official total ──────────────────────────────────────────────────────
+
+/**
+ * Whose column is the period's official total — the "Marks Scored" row on the
+ * printed sheet. The HOD signs that row last, so it is the HOD's marks. Rows
+ * written before reviewer roles existed held a single score, so that legacy
+ * column stands in when no HOD has scored.
+ *
+ * PerformanceSummary.marksScored / overallPerf hold this value and are written
+ * by the server only. They used to come from whichever reviewer's browser saved
+ * last, so an in-charge's total could overwrite the HOD's and vice versa.
+ */
+export const OFFICIAL_ROLE_ORDER: string[] = ["HOD", LEGACY_REVIEWER_ROLE];
+
+export interface OfficialTotal {
+  total: number;
+  band: string | null;
+  /** The column the total was taken from. */
+  role: string;
+}
+
+/**
+ * The official total for one period, from that period's responses. Null when
+ * none of the official columns has a score yet.
+ *
+ * `questions` should be the template's questions: they supply the weights and
+ * the maximum, and responses to questions outside them are ignored. With no
+ * template, weights fall back to 1 and no band is given, since there is no
+ * maximum to band against.
+ */
+export function officialTotal(
+  responses: Array<{ questionId: number; reviewerRole: string; score: number | null }>,
+  questions: Array<{ id: number; weight?: number | null }> | null,
+  bands: ScoreBand[] = DEFAULT_SCORE_BANDS,
+): OfficialTotal | null {
+  const weightOf = new Map<number, number>((questions ?? []).map((q) => [q.id, q.weight || 1]));
+
+  for (const role of OFFICIAL_ROLE_ORDER) {
+    const scored = responses.filter(
+      (r) =>
+        r.reviewerRole === role &&
+        r.score != null &&
+        (!questions || weightOf.has(r.questionId)),
+    );
+    if (!scored.length) continue;
+
+    const total = scored.reduce((sum, r) => sum + (r.score ?? 0) * (weightOf.get(r.questionId) ?? 1), 0);
+    const band = questions ? bandFor(total, templateMaxMarks(questions), bands) : null;
+    return { total, band, role };
+  }
+  return null;
+}
+
+/**
+ * Who may see a period's official total.
+ *
+ *   HR / Management  always.
+ *   HOD              always — it is their own marks.
+ *   The employee     only once HR has marked the period reviewed. Until then
+ *                    reviewers edit freely, so the number is not final.
+ *   Anyone else      never. An in-charge must not see the HOD's marks, the
+ *                    same rule canSeeReviewerScore applies per question.
+ */
+export function canSeeOfficialTotal(
+  viewerRole: ReviewerRole | null,
+  isHR: boolean,
+  hrReviewedAt: Date | null | undefined,
+): boolean {
+  if (isHR) return true;
+  if (viewerRole === "HOD") return true;
+  if (viewerRole === "SELF") return !!hrReviewedAt;
+  return false;
+}

@@ -1,11 +1,23 @@
 import { Request, Response } from "express";
 import { prisma } from "../../lib/prisma";
+import { resolvePermissions } from "../../lib/permissionResolver";
 
+/**
+ * List loans. Holders of admin.loans.view (the Loans page) see everyone's, with
+ * the optional ?employeeId filter; anyone else only ever gets their own — the
+ * list used to return every employee's loans to any logged-in user.
+ */
 export const getLoans = async (req: Request, res: Response) => {
   try {
+    const callerId = Number((req as any).user?.empId ?? 0);
+    if (!callerId) return res.status(403).json({ error: "Forbidden" });
+    const held = await resolvePermissions(callerId);
+    const fullAccess = held.includes("admin.loans.view" as any);
+
     const { employeeId, status } = req.query;
     const where: any = {};
-    if (employeeId) where.employeeId = Number(employeeId);
+    if (!fullAccess) where.employeeId = callerId;
+    else if (employeeId) where.employeeId = Number(employeeId);
     if (status) where.status = String(status);
 
     const loans = await prisma.loan.findMany({
