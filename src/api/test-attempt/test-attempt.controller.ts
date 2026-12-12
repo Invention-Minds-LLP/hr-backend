@@ -10,6 +10,8 @@ import { saveLocal, publicUrl, uniqueUploadName } from '../../lib/fileStorage';
 import { prisma } from "../../lib/prisma";
 import { createNotification } from '../notifications/notifications.controller';
 import { config } from '../../config';
+import { recomputeForAssignedTest } from '../../lib/trainingStatus';
+import { canActOnEmployee } from '../../lib/trainingScope';
 
 // Legacy FTP credentials — no longer used now that uploads are stored locally.
 // const FTP_CONFIG = {
@@ -116,6 +118,7 @@ export async function submitAttempt(req: Request, res: Response) {
         data: { status: 'Completed', completedAt: new Date() },
       }),
     ]);
+    await recomputeForAssignedTest(Number(assignedTestId));
 // 2️⃣ Fetch employee + test details
     const assigned = await prisma.assignedTest.findUnique({
       where: { id: Number(assignedTestId) },
@@ -261,6 +264,7 @@ export const submitAttemptDescriptive = async (req: Request, res: Response) => {
           data: { status, completedAt: new Date() },
         }),
       ]);
+      await recomputeForAssignedTest(assignedTestId);
 
       return res.json({ ok: true, score, status });
     });
@@ -270,34 +274,49 @@ export const submitAttemptDescriptive = async (req: Request, res: Response) => {
   }
 };
 
-async function calcMCQScore(responses: any[], testId: number): Promise<number> {
-  // fetch questions + correct answers from DB
+/**
+ * Weighted MCQ score (0–100) for a pure-MCQ attempt.
+ * Questions come from the test's question bank — the set the employee was shown
+ * (getAssignedTest). The old version read test.questions, keyed on
+ * Question.evaluationTestId, which nothing sets, so every attempt scored 0 and
+ * showed "On-Hold" (same bug fixed earlier in recruiting.controller.ts).
+ */
+export async function calcMCQScore(responses: any[], testId: number): Promise<number> {
   const test = await prisma.evaluationTest.findUnique({
     where: { id: testId },
-    include: { questions: { include: { options: true } } },
+    select: { questionBankId: true },
   });
   if (!test) return 0;
 
-  let total = 0;
-  let correctCount = 0;
+  const questions = await prisma.question.findMany({
+    where: { questionBankId: test.questionBankId },
+    include: { options: true },
+  });
 
-  for (const q of test.questions) {
-    if (q.type !== 'MCQ') continue;
-    total++;
+  const byQ = new Map<number, any>();
+  for (const r of responses || []) byQ.set(Number(r?.questionId), r);
 
-    // correct options
-    const correct = q.options.filter((o: any) => o.isCorrect).map((o: any) => o.id).sort();
+  let totalWeight = 0;
+  let earned = 0;
 
-    // given options
-    const r = responses.find((x: any) => x.questionId === q.id);
-    const selected = Array.isArray(r?.answer) ? r.answer.slice().sort() : [];
+  for (const q of questions) {
+    if ((q.type || '').toUpperCase() !== 'MCQ') continue;
+    const w = q.weight || 1;
+    totalWeight += w;
 
-    if (JSON.stringify(correct) === JSON.stringify(selected)) {
-      correctCount++;
+    // Option flags are the source of truth (correctAnswerIds is stale/unused).
+    const correct = q.options.filter((o) => o.isCorrect).map((o) => o.id).sort((a, b) => a - b);
+    const r = byQ.get(q.id);
+    const selected = Array.isArray(r?.answer)
+      ? r.answer.map(Number).filter((n: number) => !isNaN(n)).sort((a: number, b: number) => a - b)
+      : [];
+
+    if (correct.length > 0 && JSON.stringify(correct) === JSON.stringify(selected)) {
+      earned += w;
     }
   }
 
-  return total > 0 ? Math.round((correctCount / total) * 100) : 0;
+  return totalWeight > 0 ? Math.round((earned / totalWeight) * 100) : 0;
 }
 
 
@@ -442,6 +461,11 @@ export const evaluateAttempt = async (req: Request, res: Response) => {
       where: { id: attemptId }
     });
     if (!attempt) return res.status(404).json({ error: "Attempt not found" });
+    // Permission alone isn't enough: a Reporting Manager evaluates only their
+    // own reports, Nursing evaluators only Nursing (same rule as Training).
+    if (!(await canActOnEmployee(req, attempt.employeeId))) {
+      return res.status(403).json({ error: "You can only evaluate tests of employees in your scope" });
+    }
 
     let responses: any[] = attempt.response ? JSON.parse(attempt.response) : [];
 
@@ -523,6 +547,21 @@ export const evaluateAttempt = async (req: Request, res: Response) => {
         status: "Reviewed", // better than "Completed"
       }
     });
+
+    // The attempt has no FK to its AssignedTest; the pending one for this
+    // employee + test is the one this evaluation closes. Without this the
+    // employee's My Tests stays on "Pending Review" forever.
+    const pending = await prisma.assignedTest.findMany({
+      where: { employeeId: attempt.employeeId, testId: attempt.testId, status: "Pending Review" },
+      select: { id: true },
+    });
+    if (pending.length) {
+      await prisma.assignedTest.updateMany({
+        where: { id: { in: pending.map((p) => p.id) } },
+        data: { status: "Reviewed" },
+      });
+      for (const p of pending) await recomputeForAssignedTest(p.id);
+    }
 
     res.json({ ok: true, finalScore, obtainedMarks, totalMarks });
   } catch (err) {

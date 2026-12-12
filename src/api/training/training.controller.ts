@@ -4,73 +4,15 @@ import { Request, Response } from "express";
 import { prisma } from "../../lib/prisma";
 import { createNotification } from "../notifications/notifications.controller";
 import { AuthenticatedRequest } from "../../middleware/authMiddleware";
+import { recomputeAssignmentStatus } from "../../lib/trainingStatus";
 import test from "node:test";
 
 /* ======================================================
    TRAINING ACCESS CONTROL
    ====================================================== */
 
-type TrainingScope =
-  | { allowed: false; reason: string }
-  | { allowed: true; mode: 'ALL' }                          // HR Manager
-  | { allowed: true; mode: 'OWN_REPORTS'; managerEmpId: number } // Reporting Manager
-  | { allowed: true; mode: 'DEPT'; departmentId: number };  // Nursing Incharge / Nursing Educator
-
-const NURSING_DEPT_NAME = 'Nursing';
-// Accept the two common spellings — confirm with HR which one your DB uses.
-const NURSING_EDUCATOR_DESIGNATIONS = ['nurse educator', 'nursing educator'];
-
-/**
- * Resolves what the logged-in user is allowed to do in the training module.
- *  - HR Manager (roleId 1)                                     → manage everyone
- *  - Reporting Manager (roleId 3)                              → only their direct reports
- *  - Incharge (roleId 5) of the Nursing department             → all Nursing dept employees
- *  - Executive whose designation is "Nursing Educator"         → all Nursing dept employees
- *  - Anyone else                                               → not allowed
- */
-async function getTrainingScope(req: AuthenticatedRequest): Promise<TrainingScope> {
-  const user = req.user;
-  if (!user) return { allowed: false, reason: 'Unauthorized' };
-
-  const roleId = Number(user.roleId);
-  const empId = Number(user.empId);
-  const deptId = Number(user.deptId);
-
-  // 1. HR Manager — full scope
-  if (roleId === 1) return { allowed: true, mode: 'ALL' };
-
-  // 2. Reporting Manager — only their reports
-  if (roleId === 3) return { allowed: true, mode: 'OWN_REPORTS', managerEmpId: empId };
-
-  // 3. Look up Nursing dept once (required for the next two checks)
-  const nursingDept = await prisma.department.findFirst({
-    where: { name: NURSING_DEPT_NAME },
-    select: { id: true },
-  });
-
-  // 4. Nursing Incharge
-  if (nursingDept && roleId === 5 && deptId === nursingDept.id) {
-    return { allowed: true, mode: 'DEPT', departmentId: nursingDept.id };
-  }
-
-  // 5. Nursing Educator (designation-based) — fetch the employee's designation since it isn't in JWT
-  if (nursingDept && empId) {
-    const me = await prisma.employee.findUnique({
-      where: { id: empId },
-      select: { departmentId: true, designation: { select: { name: true } } },
-    });
-    const designationName = me?.designation?.name?.trim().toLowerCase();
-    if (
-      me?.departmentId === nursingDept.id &&
-      designationName &&
-      NURSING_EDUCATOR_DESIGNATIONS.includes(designationName)
-    ) {
-      return { allowed: true, mode: 'DEPT', departmentId: nursingDept.id };
-    }
-  }
-
-  return { allowed: false, reason: 'You do not have permission to manage trainings' };
-}
+// Scope rules live in lib/trainingScope.ts (shared with test evaluation).
+import { getTrainingScope } from "../../lib/trainingScope";
 
 /* ======================================================
    TRAINING CRUD + ASSIGNMENT
@@ -135,6 +77,8 @@ export const createTraining = async (req: AuthenticatedRequest, res: Response) =
         trainingTests: { include: { test: true } },
       },
     });
+
+    await notifyTrainerChanges(training, [], trainers);
 
     res.status(201).json(training);
   } catch (error) {
@@ -372,7 +316,36 @@ export const getTrainings = async (req: AuthenticatedRequest, res: Response) => 
       orderBy: { createdAt: 'desc' },
     });
 
-    res.json(trainings);
+    // Trainers live in a JSON column (no relation), so resolve internal
+    // trainers' names/codes here — the UI can't, since its employee list is scoped.
+    const trainerIds = new Set<number>();
+    for (const t of trainings) {
+      if (!Array.isArray(t.trainers)) continue;
+      for (const tr of t.trainers as any[]) {
+        if (tr?.trainerType === 'INTERNAL' && Number(tr.trainerId)) trainerIds.add(Number(tr.trainerId));
+      }
+    }
+    const trainerEmps = trainerIds.size
+      ? await prisma.employee.findMany({
+          where: { id: { in: [...trainerIds] } },
+          select: { id: true, firstName: true, lastName: true, employeeCode: true },
+        })
+      : [];
+    const trainerById = new Map(trainerEmps.map((e) => [e.id, e]));
+
+    const result = trainings.map((t) => ({
+      ...t,
+      trainers: Array.isArray(t.trainers)
+        ? (t.trainers as any[]).map((tr) => {
+            const emp = tr?.trainerType === 'INTERNAL' ? trainerById.get(Number(tr.trainerId)) : undefined;
+            return emp
+              ? { ...tr, employeeName: `${emp.firstName} ${emp.lastName}`.trim(), employeeCode: emp.employeeCode }
+              : tr;
+          })
+        : t.trainers,
+    }));
+
+    res.json(result);
   } catch (error) {
     console.error("❌ Failed to fetch trainings:", error);
     res.status(500).json({ error: "Failed to fetch trainings" });
@@ -535,6 +508,118 @@ export const getTrainingFeedbackSummary = async (req: Request, res: Response) =>
   }
 };
 
+/** Employee ids of the INTERNAL trainers in a training's `trainers` JSON. */
+function internalTrainerIds(trainers: unknown): Set<number> {
+  const ids = new Set<number>();
+  if (!Array.isArray(trainers)) return ids;
+  for (const tr of trainers as any[]) {
+    const id = Number(tr?.trainerId);
+    if (tr?.trainerType === 'INTERNAL' && id) ids.add(id);
+  }
+  return ids;
+}
+
+function fmtDate(d: Date | null | undefined): string {
+  if (!d) return '';
+  const x = new Date(d);
+  return `${String(x.getDate()).padStart(2, '0')}-${String(x.getMonth() + 1).padStart(2, '0')}-${x.getFullYear()}`;
+}
+
+/**
+ * Notify internal trainers added (and removed) between two versions of the
+ * trainers list. Create passes [] as `before`, so every trainer is "added".
+ * Best-effort: a notification failure never fails the save.
+ */
+async function notifyTrainerChanges(
+  training: { title: string; startDate: Date | null; endDate: Date | null; mode: string | null; location: string | null },
+  before: unknown,
+  after: unknown,
+) {
+  try {
+    const was = internalTrainerIds(before);
+    const now = internalTrainerIds(after);
+
+    const when = [fmtDate(training.startDate), fmtDate(training.endDate)].filter(Boolean).join(' – ');
+    const details = [when, training.mode, training.location].filter(Boolean).join(', ');
+    const suffix = details ? ` (${details})` : '';
+
+    for (const id of now) {
+      if (was.has(id)) continue;
+      await createNotification(id, `You have been assigned as the trainer for the training: ${training.title}${suffix}`);
+    }
+    for (const id of was) {
+      if (now.has(id)) continue;
+      await createNotification(id, `You are no longer the trainer for the training: ${training.title}`);
+    }
+  } catch (err) {
+    console.error('[training] trainer notification failed:', err);
+  }
+}
+
+/**
+ * For every existing assignment of a training:
+ *  - create AssignedTest rows for mandatory tests the employee doesn't have yet (+ notify)
+ *  - refresh dates on their not-started tests
+ *  - drop their not-started tests whose test is no longer mandatory on the training
+ *    (started/finished attempts are kept)
+ *  - recompute the assignment status
+ */
+async function syncAssignedTests(trainingId: number, assignedBy: number, trainingTitle: string) {
+  const [mandatory, assignments] = await Promise.all([
+    prisma.trainingTest.findMany({
+      where: { trainingId, isMandatory: true },
+      include: { test: { select: { name: true } } },
+    }),
+    prisma.trainingAssignment.findMany({
+      where: { trainingId },
+      select: {
+        id: true,
+        employeeId: true,
+        assignedTests: { select: { id: true, testId: true, status: true } },
+      },
+    }),
+  ]);
+  const mandatoryById = new Map(mandatory.map((t) => [t.testId, t]));
+
+  for (const a of assignments) {
+    const haveTestIds = new Set(a.assignedTests.map((t) => t.testId));
+
+    for (const t of mandatory) {
+      if (haveTestIds.has(t.testId)) continue;
+      await prisma.assignedTest.create({
+        data: {
+          testId: t.testId,
+          employeeId: a.employeeId,
+          assignedBy,
+          status: "NotStarted",
+          trainingAssignmentId: a.id,
+          testDate: t.testDate,
+          deadlineDate: t.deadlineDate,
+        },
+      });
+      await createNotification(
+        a.employeeId,
+        `A new test "${t.test?.name || 'Test'}" has been added to your training: ${trainingTitle}`
+      );
+    }
+
+    for (const at of a.assignedTests) {
+      if (at.status !== "NotStarted") continue;
+      const t = mandatoryById.get(at.testId);
+      if (t) {
+        await prisma.assignedTest.update({
+          where: { id: at.id },
+          data: { testDate: t.testDate, deadlineDate: t.deadlineDate },
+        });
+      } else {
+        await prisma.assignedTest.delete({ where: { id: at.id } });
+      }
+    }
+
+    await recomputeAssignmentStatus(trainingId, a.employeeId);
+  }
+}
+
 export const updateTraining = async (req: AuthenticatedRequest, res: Response) => {
   try {
     const { id } = req.params;
@@ -591,9 +676,19 @@ export const updateTraining = async (req: AuthenticatedRequest, res: Response) =
           testId: t.testId,
           isMandatory: t.isMandatory ?? true,
           orderNo: t.orderNo ?? index + 1,
+          testDate: t.testDate ? new Date(t.testDate) : null,
+          deadlineDate: t.deadlineDate ? new Date(t.deadlineDate) : null,
         })),
       });
     }
+
+    // 🧩 Step 2b: Bring employees who are ALREADY assigned in line with the
+    // new test list — AssignedTest rows are otherwise only created at assign
+    // time, so a test added later never reached them.
+    await syncAssignedTests(Number(id), Number(req.user?.userId) || existing.createdBy, updatedTraining.title);
+
+    // Tell internal trainers who were added / removed by this edit.
+    await notifyTrainerChanges(updatedTraining, existing.trainers, updatedTraining.trainers);
 
     // 🧩 Step 3: Return the updated training with its tests
     const result = await prisma.training.findUnique({
@@ -607,14 +702,32 @@ export const updateTraining = async (req: AuthenticatedRequest, res: Response) =
     res.status(500).json({ error: "Failed to update training" });
   }
 };
+/**
+ * The attendance day the client picked ("YYYY-MM-DD", read as a local calendar
+ * day — same midnight convention as the old `setHours(0,0,0,0)` rows).
+ * Missing/invalid → today, which was the old behaviour for every request.
+ */
+function attendanceDay(raw: unknown): Date {
+  if (typeof raw === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+    const d = new Date(`${raw}T00:00:00`);
+    if (!isNaN(d.getTime())) return d;
+  }
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  return today;
+}
+
+function fmtDay(d: Date): string {
+  return `${String(d.getDate()).padStart(2, '0')}-${String(d.getMonth() + 1).padStart(2, '0')}-${d.getFullYear()}`;
+}
+
 export const markTrainingAttendance = async (req: AuthenticatedRequest, res: Response) => {
   try {
     const { trainingId } = req.params;
     const { employeeId, status } = req.body;
     const markedBy = req.user.userId;
 
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    const today = attendanceDay(req.body?.date);
 
     // 1️⃣ Check if an attendance already exists
     const existing = await prisma.trainingAttendance.findFirst({
@@ -657,8 +770,9 @@ export const markTrainingAttendance = async (req: AuthenticatedRequest, res: Res
 
     await createNotification(
       employeeId,
-      `Your attendance for the training "${training?.title || 'Training'}" has been marked as: ${status}.`
+      `Your attendance for the training "${training?.title || 'Training'}" on ${fmtDay(today)} has been marked as: ${status}.`
     );
+    await recomputeAssignmentStatus(Number(trainingId), Number(employeeId));
     res.json({
       message: "Attendance marked successfully",
       data: record,
@@ -692,8 +806,7 @@ export const bulkMarkTrainingAttendance = async (req: AuthenticatedRequest, res:
 
     const markedBy = req.user.userId;
 
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    const today = attendanceDay(req.body?.date);
 
     for (const entry of attendanceList) {
       await prisma.trainingAttendance.upsert({
@@ -725,8 +838,9 @@ export const bulkMarkTrainingAttendance = async (req: AuthenticatedRequest, res:
 
       await createNotification(
         entry.employeeId,
-        `Your attendance for the training "${training?.title || 'Training'}" has been marked as: ${entry.status}.`
+        `Your attendance for the training "${training?.title || 'Training'}" on ${fmtDay(today)} has been marked as: ${entry.status}.`
       );
+      await recomputeAssignmentStatus(Number(trainingId), Number(entry.employeeId));
 
     }
 

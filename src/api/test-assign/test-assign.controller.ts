@@ -5,6 +5,7 @@ import { prisma } from "../../lib/prisma";
 import { sendWhatsAppTemplate } from '../leave/leave.controller';
 import { createNotification } from '../notifications/notifications.controller';
 import { AuthenticatedRequest } from '../../middleware/authMiddleware';
+import { canActOnEmployee, getTrainingScope } from '../../lib/trainingScope';
 
 const TEST_ASSIGNED_TEMPLATE_ID = '888289';
 
@@ -102,18 +103,16 @@ export const assignTestToEmployees = async (req: Request, res: Response) => {
 export const getAssignedTests = async (req: AuthenticatedRequest, res: Response) => {
   try {
 
-    const roleId = req.user.roleId;
-    const empId = req.user.empId;
+    // Same scope as Training: HR Manager → all, Reporting Manager → own
+    // reports, Nursing Incharge/Educator → Nursing dept, anyone else → none.
+    const scope = await getTrainingScope(req);
+    if (!scope.allowed) return res.json([]);
 
     let whereCondition: any = {};
-
-    // Reporting Manager → only their employees
-    if (roleId === 3) {
-      whereCondition = {
-        employee: {
-          reportingManager: empId
-        }
-      };
+    if (scope.mode === 'OWN_REPORTS') {
+      whereCondition = { employee: { reportingManager: scope.managerEmpId } };
+    } else if (scope.mode === 'DEPT') {
+      whereCondition = { employee: { departmentId: scope.departmentId } };
     }
 
     // 1) Assignments with employee & test
@@ -168,7 +167,10 @@ export const getAssignedTests = async (req: AuthenticatedRequest, res: Response)
         status: latest ? latest.status : a.status, // if attempted, show latest status
         latestAttempt: latest,               // { id, score, status, createdAt, ... } or null
         latestScore: score,                  // number | null
-        result: pass === null ? null : pass ? 'Pass' : 'On-Hold', // 'Pass' | 'Fail' | null
+        // Descriptive attempts sit at score 0 until evaluated — that's not a fail.
+        result: latest?.status === 'Pending Review'
+          ? 'Pending Review'
+          : pass === null ? null : pass ? 'Pass' : 'On-Hold', // 'Pass' | 'On-Hold' | 'Pending Review' | null
       };
     });
 
@@ -179,7 +181,7 @@ export const getAssignedTests = async (req: AuthenticatedRequest, res: Response)
   }
 };
 
-export const getAssignedTestOverview = async (req: Request, res: Response) => {
+export const getAssignedTestOverview = async (req: AuthenticatedRequest, res: Response) => {
   try {
     const assignedTestId = Number(req.params.id);
 
@@ -188,6 +190,9 @@ export const getAssignedTestOverview = async (req: Request, res: Response) => {
       include: { employee: true, test: true },
     });
     if (!assignment) return res.status(404).json({ error: 'Assignment not found' });
+    if (!(await canActOnEmployee(req, assignment.employeeId))) {
+      return res.status(403).json({ error: 'You can only view tests of employees in your scope' });
+    }
 
     // latest attempt for this employee+test
     const attempt = await prisma.evaluationAttempt.findFirst({
