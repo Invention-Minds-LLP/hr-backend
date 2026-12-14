@@ -5,6 +5,7 @@ import { withEmployeeScope, guardInScope, isViewerGlobal, resolveScope } from ".
 import type { AuthenticatedRequest } from "../../middleware/authMiddleware";
 import { hasPermission } from "../../middleware/authMiddleware";
 import { buildEmployeeDiff, auditCtxFromReq } from "../../lib/employeeAudit";
+import { SELF_EDIT_PRESERVED_SELECT, buildSelfEditPayload } from "../../lib/employeeSelfEdit";
 import { applyProbationOutcome } from "../../lib/probation";
 import { archiveRecord } from "../../lib/archivable";
 import type { Prisma } from "@prisma/client";
@@ -827,7 +828,20 @@ export const updateEmployee = async (req: AuthenticatedRequest, res: Response) =
     // guard the write, not just the read.
     if (!(await guardInScope(req, res, Number(id)))) return;
 
-    const data = req.body;
+    // My Profile saves through this same route. Without the Employee-screen
+    // permission the caller may only be editing themselves (the route guard
+    // enforces that), and only personal fields go through — see
+    // lib/employeeSelfEdit.ts.
+    const selfEdit = !(await hasPermission(req, "admin.employee.view"));
+    let data = req.body;
+    if (selfEdit) {
+      const current = await prisma.employee.findUnique({
+        where: { id: Number(id) },
+        select: SELF_EDIT_PRESERVED_SELECT,
+      });
+      if (!current) return res.status(404).json({ error: "Employee not found" });
+      data = buildSelfEditPayload(req.body, current);
+    }
 
     const {
       addresses,
@@ -936,7 +950,8 @@ export const updateEmployee = async (req: AuthenticatedRequest, res: Response) =
         geoTrackingEnabled: data.geoTrackingEnabled,
         overtimeEnabled: data.overtimeEnabled,
         // Biometric is the default; BOTH adds mobile (set via the form toggle).
-        attendanceMode: data.attendanceMode ?? 'BIOMETRIC',
+        // A self-edit keeps whatever HR set, including NULL (= inherit branch).
+        attendanceMode: selfEdit ? data.attendanceMode : (data.attendanceMode ?? 'BIOMETRIC'),
 
 
         motherName: data.motherName,
@@ -962,7 +977,9 @@ export const updateEmployee = async (req: AuthenticatedRequest, res: Response) =
         ...(Array.isArray(data.headedDepartmentIds)
           ? { headedDepartments: { set: data.headedDepartmentIds.map((d: any) => ({ id: Number(d) })) } }
           : {}),
-        designation: { connect: { id: designationId } },
+        // No designation on record → leave the relation alone (connecting to
+        // a null id is a Prisma validation error, which a self-edit would hit).
+        ...(designationId != null ? { designation: { connect: { id: designationId } } } : {}),
         incharge: inchargeId
           ? { connect: { id: Number(inchargeId) } }
           : { disconnect: true },

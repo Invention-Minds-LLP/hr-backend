@@ -2,6 +2,8 @@ import { Router, Response, NextFunction } from "express";
 import { adminResetMfa, adminResetPassword, createUser, firstLoginResendCode, firstLoginSetPassword, listAllUsers, loginCandidate, loginInit, loginMfa, loginUser, logout, refreshAccessToken, resetMyPassword, setCandidatePassword, syncUsersFromEmployees, verifyCandidateOtp, verifyOtp } from "./user.controller";
 import { AuthenticatedRequest, authenticateToken, hasPermission, requirePermission } from "../../middleware/authMiddleware";
 import { config } from "../../config";
+import { prisma } from "../../lib/prisma";
+import { canResetMfa } from "../../lib/accountSecurity";
 
 const router = Router();
 
@@ -33,6 +35,29 @@ const loginActivityViewer = hrOr(
   "admin.employee.view", "dashboard.management.view", "dashboard.manager.view", "dashboard.hrAnalytics.view",
 );
 
+/**
+ * IT resets Google Authenticator and picks the employee from this same list.
+ * Department read fresh from the DB (as adminResetMfa does), so a transfer
+ * out of IT takes effect immediately. Everyone else falls through to the
+ * normal login-activity rule.
+ */
+async function mfaResetterOrLoginActivityViewer(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  const empId = Number(req.user?.empId ?? 0);
+  if (empId) {
+    try {
+      const emp = await prisma.employee.findUnique({
+        where: { id: empId },
+        select: { Department: { select: { name: true } } },
+      });
+      if (canResetMfa(emp?.Department?.name)) return next();
+    } catch (e) {
+      console.error("[auth] IT department check failed:", e);
+      return res.status(500).json({ message: "Permission check failed" });
+    }
+  }
+  return loginActivityViewer(req, res, next);
+}
+
 router.post("/register", authenticateToken, accountAdmin, createUser);
 router.post("/login",loginUser);
 // Google Authenticator step for HR / Management / Operations (see loginUser).
@@ -58,7 +83,7 @@ router.post('/refresh', refreshAccessToken);
 router.post('/logout', logout);
 
 // Users listing (admin)
-router.get("/users", authenticateToken, loginActivityViewer, listAllUsers);
+router.get("/users", authenticateToken, mfaResetterOrLoginActivityViewer, listAllUsers);
 // Bulk-creates a login for every employee without one, password = employee
 // code. No client calls it; kept for one-off onboarding by the HR Manager only.
 router.post("/user-creation", authenticateToken, requirePermission("masters.permissions.manage"), syncUsersFromEmployees);

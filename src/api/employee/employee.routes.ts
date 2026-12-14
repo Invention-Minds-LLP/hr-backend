@@ -78,7 +78,9 @@ router.get('/:id/accruals',authenticateToken, selfOrHrOrManager("id"), getEmploy
 router.get('/:id/profile', authenticateToken, selfOrHrOrManager("id"), getEmployeeProfile);
 router.put('/:id/profile', authenticateToken, selfOrHr("id"), updateEmployeeProfile);
 router.get("/:id",authenticateToken, selfOrHrOrManager("id"), getEmployeeById);
-router.put("/:id",authenticateToken, canManageEmployees, updateEmployee);
+// My Profile saves here too: self or HR. A self-edit is cut down to personal
+// fields inside updateEmployee (lib/employeeSelfEdit.ts).
+router.put("/:id",authenticateToken, selfOrHr("id"), updateEmployee);
 router.delete("/:id",authenticateToken, canManageEmployees, deleteEmployee);
 router.post('/:employeeId/vaccinations/:vaccineIndex/proof',authenticateToken, selfOrHr("employeeId"), uploadVaccineProof);
 router.post('/:employeeId/disability',authenticateToken, selfOrHr("employeeId"), uploadEmployeeDisabilityProof);
