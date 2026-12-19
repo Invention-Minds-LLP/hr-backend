@@ -16,6 +16,44 @@ import { createMeetForInterview, googleCalendarConfigured } from '../../lib/goog
 import { isDepartmentHead, headedDepartmentIds } from '../../lib/departmentHeads';
 import { applyRoundsToJob, computeApplicationRounds } from './interviewRounds.controller';
 import { config } from '../../config';
+import jwt from 'jsonwebtoken';
+
+/** True when the request carries a valid HR Minds login token (same check as authenticateToken). */
+function hasValidToken(req: Request): boolean {
+  const token = req.headers['authorization']?.split(' ')[1];
+  if (!token || !config.jwtSecret) return false;
+  try {
+    jwt.verify(token, config.jwtSecret, { algorithms: ['HS256'] });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Why a job is open (Replacement / New Opening / Planned Addition) is internal;
+// the public career site shows only "Executive – Billing".
+const JOB_TYPE_SUFFIX = /\s+[–-]\s+(Replacement|Planned Addition|New Opening)\s*$/i;
+function publicJobTitle(title: string): string {
+  return title.replace(JOB_TYPE_SUFFIX, '').trim() || title;
+}
+
+/**
+ * The bare designation behind a generated job title, for places that carry the
+ * department separately (offer letter) or need a real designation (joining):
+ *   "Executive (2-4 yrs) – Billing – Replacement" → "Executive"
+ * Strips the opening type, then " – <department>", then the experience tag.
+ * Hand-typed titles without these parts come back unchanged.
+ */
+function designationFromJobTitle(title: string, departmentName?: string | null): string {
+  let t = publicJobTitle(title);
+  const dept = departmentName?.trim();
+  if (dept) {
+    const esc = dept.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    t = t.replace(new RegExp(`\\s+[–-]\\s+${esc}\\s*$`, 'i'), '');
+  }
+  t = t.replace(/\s*\((Fresher|\d+(-\d+)?\+? yrs)\)\s*$/i, '');
+  return t.trim() || title.trim();
+}
 
 
 const prisma = new PrismaClient();
@@ -507,10 +545,14 @@ export class RecruitingController {
       prisma.job.count({ where }),
     ]);
 
+    // This list is public (career website, no login) and internal (HR screens,
+    // logged in). Only logged-in callers see the opening type in the title.
+    const internal = hasValidToken(req);
+
     // Flatten department name + keep a compact shape
     const out = rows.map((j) => ({
       id: j.id,
-      title: j.title,
+      title: internal ? j.title : publicJobTitle(j.title),
       departmentId: j.departmentId,
       departmentName: j.department?.name ?? null,
       location: j.location,
@@ -877,7 +919,7 @@ export class RecruitingController {
         await sendApplicationRejectionMail({
           to: app.candidate.email,
           candidateName: app.candidate.name,
-          jobTitle: app.job.title,
+          jobTitle: publicJobTitle(app.job.title),
           companyName: config.branding.companyName || config.branding.hospitalName || undefined,
         });
       } catch (mailErr) {
@@ -1916,7 +1958,7 @@ export class RecruitingController {
         await sendInterviewMail({
           to: app.candidate.email,
           candidateName: app.candidate.name,
-          jobTitle: app.job.title,
+          jobTitle: publicJobTitle(app.job.title),
           stage,
           startTime: start.toLocaleString(),
           endTime: end.toLocaleString(),
@@ -2133,7 +2175,7 @@ export class RecruitingController {
           hospitalName: config.branding.hospitalName, hospitalAddress: config.branding.hospitalAddress,
           googleLocationUrl: config.branding.hospitalGoogleMap,
         };
-        try { if (app.candidate.email) await sendInterviewMail({ ...base, to: app.candidate.email }); } catch { /* */ }
+        try { if (app.candidate.email) await sendInterviewMail({ ...base, jobTitle: publicJobTitle(app.job.title), to: app.candidate.email }); } catch { /* */ }
         for (const e of emps) {
           try { await createNotification(e.id, `🎤 You're on the ${stage} panel (session ${i + 1}) for ${app.candidate.name} (${app.job.title}) on ${start.toLocaleString()}.`); } catch { /* */ }
           if (e.email) { try { await sendInterviewMail({ ...base, to: e.email, recipientType: 'PANELIST', recipientName: `${e.firstName} ${e.lastName}`.trim() }); } catch { /* */ } }
@@ -2307,7 +2349,7 @@ export class RecruitingController {
     let mailStatus: 'sent' | 'failed' | 'skipped' = 'skipped';
     if (existing.application.candidate.email) {
       try {
-        await sendInterviewMail({ ...emailArgs, to: existing.application.candidate.email });
+        await sendInterviewMail({ ...emailArgs, jobTitle: publicJobTitle(emailArgs.jobTitle), to: existing.application.candidate.email });
         mailStatus = 'sent';
       } catch (e) {
         mailStatus = 'failed';
@@ -2372,7 +2414,7 @@ export class RecruitingController {
         await transporter.sendMail({
           from: config.smtp.from,
           to: existing.application.candidate.email,
-          subject: `Interview cancelled – ${existing.application.job.title}`,
+          subject: `Interview cancelled – ${publicJobTitle(existing.application.job.title)}`,
           text:
             `Dear ${existing.application.candidate.name},\n\n` +
             `Your ${existing.stage} interview scheduled for ${when} has been cancelled. ` +
@@ -2679,7 +2721,7 @@ export class RecruitingController {
         await sendInterviewMail({ ...emailArgs, to: emp.email, recipientType: 'PANELIST', recipientName: emailArgs.panelNames });
       }
       if (existing.application.candidate.email) {
-        await sendInterviewMail({ ...emailArgs, to: existing.application.candidate.email });
+        await sendInterviewMail({ ...emailArgs, jobTitle: publicJobTitle(emailArgs.jobTitle), to: existing.application.candidate.email });
       }
     } catch (e) {
       console.error('[splitPanelMember] email failed:', e);
@@ -2887,7 +2929,8 @@ export class RecruitingController {
       const letterData: OfferLetterData = {
         candidateName:  offer.application.candidate.name,
         candidateEmail: offer.application.candidate.email,
-        jobTitle:       offer.application.job.title,
+        // Letter shows the department on its own line — title is the bare designation.
+        jobTitle:       designationFromJobTitle(offer.application.job.title, offer.application.job.department?.name),
         departmentName: offer.application.job.department?.name ?? null,
         ctc:            ctcNum,
         joinLocation:   updated.joinLocation,
@@ -2906,7 +2949,7 @@ export class RecruitingController {
         cc:  ccList,
         bcc: bccList,
         candidateName: offer.application.candidate.name,
-        jobTitle:      offer.application.job.title,
+        jobTitle:      publicJobTitle(offer.application.job.title),
         proposedJoinAt: updated.proposedJoinAt,
         ctc:            ctcNum,
         joinLocation:   updated.joinLocation,
@@ -3130,7 +3173,7 @@ export class RecruitingController {
     const pdfBuffer = await generateOfferLetterPdf({
       candidateName:  offer.application.candidate.name,
       candidateEmail: offer.application.candidate.email,
-      jobTitle:       offer.application.job.title,
+      jobTitle:       designationFromJobTitle(offer.application.job.title, offer.application.job.department?.name),
       departmentName: offer.application.job.department?.name ?? null,
       ctc:            offer.ctc ?? null,
       joinLocation:   offer.joinLocation ?? null,
@@ -3178,7 +3221,7 @@ export class RecruitingController {
     const pdfBuffer = await generateOfferLetterPdf({
       candidateName:  offer.application.candidate.name,
       candidateEmail: offer.application.candidate.email,
-      jobTitle:       offer.application.job.title,
+      jobTitle:       designationFromJobTitle(offer.application.job.title, offer.application.job.department?.name),
       departmentName: offer.application.job.department?.name ?? null,
       ctc:            Number.isNaN(ctcNum as any) ? (offer.ctc ?? null) : ctcNum,
       joinLocation:   joinLocation ?? offer.joinLocation ?? null,
@@ -3264,7 +3307,11 @@ export class RecruitingController {
       where: { id },
       include: {
         application: {
-          include: { candidate: true, job: true, bgv: { include: { documents: true } } }
+          include: {
+            candidate: true,
+            job: { include: { department: { select: { name: true } } } },
+            bgv: { include: { documents: true } },
+          }
         }
       }
     });
@@ -3329,7 +3376,11 @@ export class RecruitingController {
       const carriedExperience = expMatch ? Number(expMatch[0]) : null;
 
       // 🔹 STEP 1: resolve designation
-      const designationName = job.title?.trim() || 'Employee';
+      // The job title is "Executive (2-4 yrs) – Billing – Replacement"; using it
+      // whole created a new junk designation per job. Reduce it to "Executive".
+      const designationName = job.title?.trim()
+        ? designationFromJobTitle(job.title, job.department?.name)
+        : 'Employee';
 
       let designation = await tx.designation.findFirst({
         where: { name: designationName }
@@ -3467,7 +3518,7 @@ export class RecruitingController {
         await sendJoiningWelcomeMail({
           to: updated.employee.email,
           employeeName: `${updated.employee.firstName} ${updated.employee.lastName}`.trim(),
-          jobTitle: offer.application.job.title,
+          jobTitle: designationFromJobTitle(offer.application.job.title, offer.application.job.department?.name),
           username: updated.username,
           tempPassword: updated.tempPassword,
           dateOfJoining: updated.employee.dateOfJoining,
@@ -3787,7 +3838,8 @@ export class RecruitingController {
       .filter((a) => a.offer)
       .map((a) => ({
         applicationId: a.id,
-        jobTitle: a.job.title,
+        // Candidate portal: department is its own field, and the opening type is internal.
+        jobTitle: designationFromJobTitle(a.job.title, a.job.department?.name),
         departmentName: a.job.department?.name ?? null,
         offer: a.offer,
       }));

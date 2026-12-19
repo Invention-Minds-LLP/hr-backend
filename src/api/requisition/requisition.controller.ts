@@ -226,8 +226,12 @@ export const createRequisition = async (req: Request, res: Response) => {
     return res.status(500).json({ message: "Internal server error" });
   }
 };
-function buildJobTitle(item: any, fallbackTitle?: string) {
+// departmentName is part of the title because the client's career website
+// shows only the title — "Executive – Replacement" was ambiguous across
+// Billing / Front Office / etc.
+function buildJobTitle(item: any, fallbackTitle?: string, departmentName?: string | null) {
   const designation = item.designation || fallbackTitle || "Untitled";
+  const deptPart = departmentName ? ` – ${departmentName}` : "";
 
   let expPart = "";
 
@@ -252,7 +256,7 @@ function buildJobTitle(item: any, fallbackTitle?: string) {
 
   const typeLabel = typeMap[item.type] || item.type || "";
 
-  return `${designation}${expPart}${typeLabel ? " – " + typeLabel : ""}`;
+  return `${designation}${expPart}${deptPart}${typeLabel ? " – " + typeLabel : ""}`;
 }
 
 // Build a human-readable education requirement from the requisition's edu flags
@@ -400,8 +404,11 @@ export const updateRequisitionStatus = async (req: AuthenticatedRequest, res: Re
             });
           } else {
             // ✅ Create multiple jobs from breakdown
+            const reqDept = requisition.departmentId
+              ? await prisma.department.findUnique({ where: { id: requisition.departmentId }, select: { name: true } })
+              : null;
             for (const item of breakdown) {
-              const jobTitle = buildJobTitle(item, requisition.title ?? undefined);
+              const jobTitle = buildJobTitle(item, requisition.title ?? undefined, reqDept?.name);
               await prisma.job.create({
                 data: {
                   title: jobTitle,

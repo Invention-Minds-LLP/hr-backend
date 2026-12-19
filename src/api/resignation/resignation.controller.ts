@@ -520,9 +520,13 @@ export async function hrApprove(req: AuthenticatedRequest, res: Response) {
 
     if (!existingJob && upd.employee) {
       const designationName = upd.employee.designation?.name ?? 'Default';
+      // Department in the title: the client's career site shows only the title.
+      const deptName = upd.employee.Department?.name;
       const newJob = await prisma.job.create({
         data: {
-          title: `${designationName} - Replacement`,
+          title: deptName
+            ? `${designationName} – ${deptName} – Replacement`
+            : `${designationName} - Replacement`,
           departmentId: upd.employee.departmentId,
           location: upd.employee.Branch?.location || 'Unknown',
           headcount: 1,
